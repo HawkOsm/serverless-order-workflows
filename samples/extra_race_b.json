@@ -1,0 +1,15 @@
+{
+  "orderId": "ORD-1013",
+  "customerId": "CUST-103",
+  "items": [
+    {
+      "productId": "P400",
+      "quantity": 1
+    }
+  ],
+  "paymentMethod": "CREDIT_CARD",
+  "deliveryType": "EXPRESS",
+  "simulate": {
+    "reserveDelaySeconds": 5
+  }
+}

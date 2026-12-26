@@ -1,0 +1,51 @@
+{
+  "customers": [
+    {
+      "customerId": "CUST-101",
+      "name": "Ayşe Yılmaz",
+      "eligibilityStatus": "ACTIVE"
+    },
+    {
+      "customerId": "CUST-102",
+      "name": "Mehmet Kaya",
+      "eligibilityStatus": "BLOCKED"
+    },
+    {
+      "customerId": "CUST-103",
+      "name": "Zeynep Demir",
+      "eligibilityStatus": "ACTIVE"
+    }
+  ],
+  "products": [
+    {
+      "productId": "P100",
+      "name": "Wireless Mouse",
+      "unitPrice": 2500,
+      "availableQuantity": 100
+    },
+    {
+      "productId": "P200",
+      "name": "Mechanical Keyboard",
+      "unitPrice": 12000,
+      "availableQuantity": 50
+    },
+    {
+      "productId": "P300",
+      "name": "27-inch Monitor",
+      "unitPrice": 45000,
+      "availableQuantity": 10
+    },
+    {
+      "productId": "P400",
+      "name": "Limited Edition Headset",
+      "unitPrice": 19999,
+      "availableQuantity": 1
+    },
+    {
+      "productId": "P500",
+      "name": "Out-of-stock Webcam",
+      "unitPrice": 8000,
+      "availableQuantity": 0
+    }
+  ]
+}

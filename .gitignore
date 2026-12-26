@@ -1,0 +1,26 @@
+# secrets and local AWS config: never commit
+.env
+.env.*
+*.pem
+credentials
+.aws/
+samconfig.toml
+
+# build output
+.aws-sam/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+node_modules/
+
+# own notes on grading and planning: never commit
+private/
+
+# course material (not ours to publish)
+*.pptx
+*.docx
+docs/PPT_*.pdf
+
+# editor settings
+.idea/

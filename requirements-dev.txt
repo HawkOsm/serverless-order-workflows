@@ -1,0 +1,5 @@
+# Only for your own computer: the unit tests and db/seed.py.
+# The Lambdas need nothing from here; boto3 is part of the Lambda Python runtime.
+# [crt] is needed when you sign in with `aws login`.
+boto3[crt]~=1.45
+pytest~=9.2

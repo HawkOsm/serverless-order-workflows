@@ -1,0 +1,102 @@
+{
+  "Comment": "Scheduled report (Standard). Trigger: EventBridge Scheduler. Design: docs/design.md section 6.2.",
+  "TimeoutSeconds": 900,
+  "StartAt": "WaitForLateWrites",
+  "States": {
+    "WaitForLateWrites": {
+      "Type": "Wait",
+      "Seconds": 60,
+      "Comment": "The Orders index is updated shortly after the table; wait so late orders are counted.",
+      "Next": "BuildReport"
+    },
+    "BuildReport": {
+      "Type": "Task",
+      "Resource": "${BuildReportArn}",
+      "Parameters": {
+        "input.$": "$",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.report",
+      "TimeoutSeconds": 70,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 6,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "HasOrders"
+    },
+    "HasOrders": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.report.totalOrders",
+          "NumericEquals": 0,
+          "Next": "NoOrdersInPeriod"
+        }
+      ],
+      "Default": "StoreReport"
+    },
+    "NoOrdersInPeriod": {
+      "Type": "Pass",
+      "Result": "No orders were processed in this period.",
+      "ResultPath": "$.report.note",
+      "Next": "StoreReport"
+    },
+    "StoreReport": {
+      "Type": "Task",
+      "Comment": "Direct S3 PutObject from Step Functions (no Lambda).",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "${ReportsBucketName}",
+        "Key.$": "$.report.s3Key",
+        "Body.$": "$.report",
+        "ContentType": "application/json"
+      },
+      "ResultPath": "$.stored",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReportFailed"
+        }
+      ],
+      "Next": "ReportStored"
+    },
+    "ReportStored": {
+      "Type": "Succeed"
+    },
+    "ReportFailed": {
+      "Type": "Fail",
+      "Error": "ReportFailed",
+      "CausePath": "$.error.Cause"
+    }
+  }
+}

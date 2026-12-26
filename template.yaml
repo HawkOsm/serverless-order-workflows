@@ -1,0 +1,573 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  SE 4458 Assignment 3 (Group A) - serverless order processing with Step Functions,
+  Lambda, EventBridge, EventBridge Scheduler, S3 and DynamoDB. Design: docs/design.md.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: demo
+  ReportScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    Description: Demo value. Production would be cron(0 23 * * ? *).
+  ReportPeriodMinutes:
+    Type: Number
+    Default: 5
+    Description: >
+      Length of the window each report covers. Must match the schedule: 5 for
+      rate(5 minutes), 1440 for one report a day. Otherwise orders are counted twice or missed.
+  ReportScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Set to DISABLED after recording the demo to stop charges.
+  EnableSimulation:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Set to true only for the tests. Then the optional "simulate" field in an order file can
+      trigger payment, confirmation and notification failures. Must be false in production.
+
+Globals:
+  Function:
+    CodeUri: src/          # one package for all functions; Handler picks the entry point
+    Runtime: python3.14
+    Architectures: [arm64]
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    LoggingConfig:
+      LogFormat: JSON
+      LogGroup: !Ref LambdaLogs
+    Environment:
+      Variables:
+        CUSTOMERS_TABLE: !Ref CustomersTable
+        PRODUCTS_TABLE: !Ref ProductsTable
+        ORDERS_TABLE: !Ref OrdersTable
+        ORDER_ITEMS_TABLE: !Ref OrderItemsTable
+        PAYMENTS_TABLE: !Ref PaymentsTable
+        SIMULATION_ENABLED: !Ref EnableSimulation
+        METRICS_NAMESPACE: !Sub "SE4458/${Stage}/Orders"
+
+Resources:
+  # ================================================================ storage
+  # Orders bucket: sends events to EventBridge. No role in this stack may write to it,
+  # so no workflow step can create a new order event (no recursion by IAM, not only by filter).
+  OrdersBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "se4458-orders-${AWS::AccountId}-${Stage}"
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Reports bucket: EventBridge notifications are off, so reports never trigger anything.
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "se4458-reports-${AWS::AccountId}-${Stage}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "se4458-${Stage}-Customers"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: customerId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: customerId, KeyType: HASH }
+
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "se4458-${Stage}-Products"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: productId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: productId, KeyType: HASH }
+
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "se4458-${Stage}-Orders"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+        - { AttributeName: processedDate, AttributeType: S }
+        - { AttributeName: processedAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        # Sparse index: orders still PROCESSING have no processedDate and are not in it.
+        - IndexName: byProcessedDate
+          KeySchema:
+            - { AttributeName: processedDate, KeyType: HASH }
+            - { AttributeName: processedAt, KeyType: RANGE }
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, totalAmount, customerId, rejectionReason]
+
+  OrderItemsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "se4458-${Stage}-OrderItems"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+        - { AttributeName: productId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+        - { AttributeName: productId, KeyType: RANGE }
+
+  PaymentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "se4458-${Stage}-Payments"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+
+  # ================================================================ order Lambdas (11)
+  # One log group for all 12 Lambdas: one place to search, and it is deleted with the stack.
+  LambdaLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/se4458/${Stage}/lambdas"
+      RetentionInDays: 14
+
+  LoadOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.load_order.handler
+      Environment:
+        Variables:
+          ORDERS_BUCKET: !Sub "se4458-orders-${AWS::AccountId}-${Stage}"
+          ORDERS_PREFIX: incoming/
+          MAX_ORDER_BYTES: "102400"
+      Policies:
+        - S3ReadPolicy: { BucketName: !Sub "se4458-orders-${AWS::AccountId}-${Stage}" }
+
+  ValidateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.validate_order.handler
+
+  ClaimOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.claim_order.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+
+  CheckCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.check_customer.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt CustomersTable.Arn
+
+  CheckProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.check_product.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt ProductsTable.Arn
+
+  CalculateTotalFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.calculate_total.handler
+
+  ReserveInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.reserve_inventory.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource: !GetAtt OrdersTable.Arn
+
+  ProcessPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.process_payment.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt PaymentsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:ConditionCheckItem]
+              Resource: !GetAtt OrdersTable.Arn
+
+  ConfirmOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.confirm_order.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt OrderItemsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:ConditionCheckItem]
+              Resource: !GetAtt PaymentsTable.Arn
+
+  RejectOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.reject_order.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt PaymentsTable.Arn
+
+  SendNotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.send_notification.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+
+  # ================================================================ report Lambda
+  BuildReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.build_report.handler
+      Timeout: 60
+      Environment:
+        Variables:
+          REPORT_PERIOD_MINUTES: !Ref ReportPeriodMinutes
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:Query]
+              Resource: !Sub "${OrdersTable.Arn}/index/byProcessedDate"
+
+  # ================================================================ workflows
+  OrderWorkflowLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/se4458-${Stage}-order-processing"
+      RetentionInDays: 14
+
+  ReportWorkflowLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/se4458-${Stage}-order-report"
+      RetentionInDays: 14
+
+  # Events EventBridge could not deliver to the order workflow end up here.
+  OrderEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "se4458-${Stage}-order-events-dlq"
+      MessageRetentionPeriod: 1209600
+
+  OrderProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "se4458-${Stage}-order-processing"
+      Type: STANDARD
+      DefinitionUri: statemachines/order.asl.json
+      DefinitionSubstitutions:
+        LoadOrderArn: !GetAtt LoadOrderFunction.Arn
+        ValidateOrderArn: !GetAtt ValidateOrderFunction.Arn
+        ClaimOrderArn: !GetAtt ClaimOrderFunction.Arn
+        CheckCustomerArn: !GetAtt CheckCustomerFunction.Arn
+        CheckProductArn: !GetAtt CheckProductFunction.Arn
+        CalculateTotalArn: !GetAtt CalculateTotalFunction.Arn
+        ReserveInventoryArn: !GetAtt ReserveInventoryFunction.Arn
+        ProcessPaymentArn: !GetAtt ProcessPaymentFunction.Arn
+        ConfirmOrderArn: !GetAtt ConfirmOrderFunction.Arn
+        RejectOrderArn: !GetAtt RejectOrderFunction.Arn
+        SendNotificationArn: !GetAtt SendNotificationFunction.Arn
+        OrdersTableName: !Ref OrdersTable
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt OrderWorkflowLogs.Arn
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref LoadOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ValidateOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ClaimOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref CheckCustomerFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref CheckProductFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref CalculateTotalFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ReserveInventoryFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ProcessPaymentFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ConfirmOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref RejectOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref SendNotificationFunction }
+        - Statement:
+            # RecordNotificationFailure: direct DynamoDB integration.
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+            # Minimum permissions for Step Functions to deliver logs to CloudWatch Logs.
+            # These log-delivery actions only accept "*" as resource (AWS documentation).
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+            # X-Ray tracing of the workflow (these actions also only accept "*").
+            - Effect: Allow
+              Action:
+                - xray:PutTraceSegments
+                - xray:PutTelemetryRecords
+                - xray:GetSamplingRules
+                - xray:GetSamplingTargets
+              Resource: "*"
+      Events:
+        # The EventBridge rule. Only new .json objects under incoming/ in the orders bucket
+        # start the workflow. EventBridge tries for up to 24 hours (its default); events it still
+        # cannot deliver go to the dead-letter queue.
+        OrderUploaded:
+          Type: EventBridgeRule
+          Properties:
+            RuleName: !Sub "se4458-${Stage}-order-uploaded"
+            Pattern:
+              source: [aws.s3]
+              detail-type: [Object Created]
+              detail:
+                bucket:
+                  name: [!Ref OrdersBucket]
+                object:
+                  key:
+                    - wildcard: "incoming/*.json"
+            DeadLetterConfig:
+              Arn: !GetAtt OrderEventsDLQ.Arn
+
+  # EventBridge must be allowed to send undeliverable events to the dead-letter queue.
+  OrderEventsDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref OrderEventsDLQ]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt OrderEventsDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/se4458-${Stage}-order-uploaded"
+
+  ReportStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "se4458-${Stage}-order-report"
+      Type: STANDARD
+      DefinitionUri: statemachines/report.asl.json
+      DefinitionSubstitutions:
+        BuildReportArn: !GetAtt BuildReportFunction.Arn
+        ReportsBucketName: !Ref ReportsBucket
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ReportWorkflowLogs.Arn
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref BuildReportFunction }
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub "${ReportsBucket.Arn}/reports/*"
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+            # X-Ray tracing of the workflow (these actions also only accept "*").
+            - Effect: Allow
+              Action:
+                - xray:PutTraceSegments
+                - xray:PutTelemetryRecords
+                - xray:GetSamplingRules
+                - xray:GetSamplingTargets
+              Resource: "*"
+      Events:
+        # The EventBridge Scheduler schedule.
+        ReportSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "se4458-${Stage}-order-report"
+            ScheduleExpression: !Ref ReportScheduleExpression
+            ScheduleExpressionTimezone: Europe/Istanbul
+            State: !Ref ReportScheduleState
+            FlexibleTimeWindow:
+              Mode: "OFF"
+            Input: '{"scheduledTime": "<aws.scheduler.scheduled-time>"}'
+
+  # ================================================================ monitoring
+  # Business metrics (OrdersConfirmed, OrdersRejected, Revenue, DuplicateOrders) are written by
+  # the Lambdas in CloudWatch Embedded Metric Format, under METRICS_NAMESPACE,
+  # dimension Service=OrderProcessing (and Service+Reason for rejections).
+
+  # A sudden rise in rejections usually means a broken upstream system, not bad customers.
+  RejectionSpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "se4458-${Stage}-rejection-spike"
+      AlarmDescription: More than 20 orders rejected in 5 minutes.
+      Namespace: !Sub "SE4458/${Stage}/Orders"
+      MetricName: OrdersRejected
+      Dimensions:
+        - { Name: Service, Value: OrderProcessing }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # Any message here is an uploaded order that never started a workflow.
+  LostOrderEventsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "se4458-${Stage}-order-events-in-dlq"
+      AlarmDescription: An order upload event could not be delivered to the workflow.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt OrderEventsDLQ.QueueName }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  OrdersDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "se4458-${Stage}-orders"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+               "properties": {"title": "Order workflow executions", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [
+                   ["AWS/States", "ExecutionsStarted", "StateMachineArn", "${OrderSm}"],
+                   [".", "ExecutionsSucceeded", ".", "."],
+                   [".", "ExecutionsFailed", ".", "."],
+                   [".", "ExecutionsTimedOut", ".", "."]]}},
+              {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+               "properties": {"title": "Order workflow duration (p50 / p95, ms)", "region": "${AWS::Region}", "period": 300,
+                 "metrics": [
+                   ["AWS/States", "ExecutionTime", "StateMachineArn", "${OrderSm}", {"stat": "p50"}],
+                   ["...", {"stat": "p95"}]]}},
+              {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+               "properties": {"title": "Business: confirmed vs rejected orders", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [
+                   ["${Ns}", "OrdersConfirmed", "Service", "OrderProcessing"],
+                   [".", "OrdersRejected", ".", "."],
+                   [".", "DuplicateOrders", ".", "."]]}},
+              {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+               "properties": {"title": "Business: revenue (USD)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [["${Ns}", "Revenue", "Service", "OrderProcessing"]]}},
+              {"type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+               "properties": {"title": "Lambda errors", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [
+                   ["AWS/Lambda", "Errors", "FunctionName", "${LoadOrderFunction}"],
+                   ["...", "${ValidateOrderFunction}"],
+                   ["...", "${ClaimOrderFunction}"],
+                   ["...", "${CheckCustomerFunction}"],
+                   ["...", "${CheckProductFunction}"],
+                   ["...", "${CalculateTotalFunction}"],
+                   ["...", "${ReserveInventoryFunction}"],
+                   ["...", "${ProcessPaymentFunction}"],
+                   ["...", "${ConfirmOrderFunction}"],
+                   ["...", "${RejectOrderFunction}"],
+                   ["...", "${SendNotificationFunction}"],
+                   ["...", "${BuildReportFunction}"]]}},
+              {"type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+               "properties": {"title": "Report workflow executions", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                 "metrics": [
+                   ["AWS/States", "ExecutionsSucceeded", "StateMachineArn", "${ReportSm}"],
+                   [".", "ExecutionsFailed", ".", "."]]}}
+            ]
+          }
+        - OrderSm: !Ref OrderProcessingStateMachine
+          ReportSm: !Ref ReportStateMachine
+          Ns: !Sub "SE4458/${Stage}/Orders"
+
+Outputs:
+  OrdersBucketName:
+    Value: !Ref OrdersBucket
+    Description: Upload order files to s3://<this>/incoming/
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+  OrderStateMachineArn:
+    Value: !Ref OrderProcessingStateMachine
+  ReportStateMachineArn:
+    Value: !Ref ReportStateMachine
+  DashboardName:
+    Value: !Ref OrdersDashboard
