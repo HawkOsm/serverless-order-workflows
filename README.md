@@ -2,7 +2,7 @@
 
 SE 4458 Software Architecture & Design of Modern Large Scale Systems, Assignment 3 (Group A).
 
-- Demo video: TODO (unlisted YouTube link)
+- Demo video (7:51): <https://youtu.be/Tju32jMAH2k>
 - Design notes and requirements checklist: [docs/design.md](docs/design.md)
 - The steps, the undo and every error route, as a drawing: [docs/step_pipeline.md](docs/step_pipeline.md)
 - Deployment, click by click: [docs/aws-guide.md](docs/aws-guide.md)
