@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
   SE 4458 Assignment 3 (Group A) - serverless order processing with Step Functions,
-  Lambda, EventBridge, EventBridge Scheduler, S3 and DynamoDB. Design: docs/design.md.
+  Lambda, EventBridge, EventBridge Scheduler, S3 and DynamoDB. Design: docs/step_pipeline.md.
 
 Parameters:
   Stage:
@@ -33,7 +33,6 @@ Parameters:
 
 Globals:
   Function:
-    CodeUri: src/          # one package for all functions; Handler picks the entry point
     Runtime: python3.14
     Architectures: [arm64]
     Timeout: 15
@@ -143,8 +142,9 @@ Resources:
       KeySchema:
         - { AttributeName: orderId, KeyType: HASH }
 
-  # ================================================================ order Lambdas (11)
-  # One log group for all 12 Lambdas: one place to search, and it is deleted with the stack.
+  # ================================================================ order Lambdas (14)
+  # All functions use the same small package (src/); Handler picks the entry point.
+  # One log group for all 15 Lambdas: one place to search, and it is deleted with the stack.
   LambdaLogs:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -154,6 +154,7 @@ Resources:
   LoadOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.load_order.handler
       Environment:
         Variables:
@@ -166,11 +167,13 @@ Resources:
   ValidateOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.validate_order.handler
 
   ClaimOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.claim_order.handler
       Policies:
         - Statement:
@@ -181,6 +184,7 @@ Resources:
   CheckCustomerFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.check_customer.handler
       Policies:
         - Statement:
@@ -191,6 +195,7 @@ Resources:
   CheckProductFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.check_product.handler
       Policies:
         - Statement:
@@ -201,11 +206,13 @@ Resources:
   CalculateTotalFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.calculate_total.handler
 
   ReserveInventoryFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.reserve_inventory.handler
       Timeout: 30
       Policies:
@@ -220,6 +227,7 @@ Resources:
   ProcessPaymentFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.process_payment.handler
       Policies:
         - Statement:
@@ -230,9 +238,21 @@ Resources:
               Action: [dynamodb:ConditionCheckItem]
               Resource: !GetAtt OrdersTable.Arn
 
+  ConfirmPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers.confirm_payment.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt PaymentsTable.Arn
+
   ConfirmOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.confirm_order.handler
       Timeout: 30
       Policies:
@@ -247,9 +267,43 @@ Resources:
               Action: [dynamodb:ConditionCheckItem]
               Resource: !GetAtt PaymentsTable.Arn
 
+  RefundPaymentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers.refund_payment.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt PaymentsTable.Arn
+
+  ReleaseInventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers.release_inventory.handler
+      Timeout: 30
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem]
+              Resource: !GetAtt ProductsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt PaymentsTable.Arn
+
   RejectOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.reject_order.handler
       Timeout: 30
       Policies:
@@ -257,16 +311,11 @@ Resources:
             - Effect: Allow
               Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
               Resource: !GetAtt OrdersTable.Arn
-            - Effect: Allow
-              Action: [dynamodb:UpdateItem]
-              Resource: !GetAtt ProductsTable.Arn
-            - Effect: Allow
-              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
-              Resource: !GetAtt PaymentsTable.Arn
 
   SendNotificationFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.send_notification.handler
       Policies:
         - Statement:
@@ -278,6 +327,7 @@ Resources:
   BuildReportFunction:
     Type: AWS::Serverless::Function
     Properties:
+      CodeUri: src/
       Handler: handlers.build_report.handler
       Timeout: 60
       Environment:
@@ -324,7 +374,10 @@ Resources:
         CalculateTotalArn: !GetAtt CalculateTotalFunction.Arn
         ReserveInventoryArn: !GetAtt ReserveInventoryFunction.Arn
         ProcessPaymentArn: !GetAtt ProcessPaymentFunction.Arn
+        ConfirmPaymentArn: !GetAtt ConfirmPaymentFunction.Arn
         ConfirmOrderArn: !GetAtt ConfirmOrderFunction.Arn
+        RefundPaymentArn: !GetAtt RefundPaymentFunction.Arn
+        ReleaseInventoryArn: !GetAtt ReleaseInventoryFunction.Arn
         RejectOrderArn: !GetAtt RejectOrderFunction.Arn
         SendNotificationArn: !GetAtt SendNotificationFunction.Arn
         OrdersTableName: !Ref OrdersTable
@@ -345,7 +398,10 @@ Resources:
         - LambdaInvokePolicy: { FunctionName: !Ref CalculateTotalFunction }
         - LambdaInvokePolicy: { FunctionName: !Ref ReserveInventoryFunction }
         - LambdaInvokePolicy: { FunctionName: !Ref ProcessPaymentFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ConfirmPaymentFunction }
         - LambdaInvokePolicy: { FunctionName: !Ref ConfirmOrderFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref RefundPaymentFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref ReleaseInventoryFunction }
         - LambdaInvokePolicy: { FunctionName: !Ref RejectOrderFunction }
         - LambdaInvokePolicy: { FunctionName: !Ref SendNotificationFunction }
         - Statement:
@@ -487,6 +543,49 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
 
+  # Technical failures of both workflows. AWS counts a normal rejection (OrderRejected) as a failed
+  # execution too, so the metric ExecutionsFailed would ring for every blocked customer. These two
+  # filters read the error name in the workflow logs and leave normal rejections out.
+  OrderWorkflowFailures:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref OrderWorkflowLogs
+      FilterPattern: >-
+        { ($.type = "ExecutionFailed" && $.details.error != "OrderRejected") ||
+        $.type = "ExecutionTimedOut" || $.type = "ExecutionAborted" }
+      MetricTransformations:
+        - MetricNamespace: !Sub "SE4458/${Stage}/Orders"
+          MetricName: FailedWorkflows
+          MetricValue: "1"
+
+  ReportWorkflowFailures:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ReportWorkflowLogs
+      FilterPattern: >-
+        { ($.type = "ExecutionFailed") ||
+        $.type = "ExecutionTimedOut" || $.type = "ExecutionAborted" }
+      MetricTransformations:
+        - MetricNamespace: !Sub "SE4458/${Stage}/Orders"
+          MetricName: FailedWorkflows
+          MetricValue: "1"
+
+  FailedWorkflowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "se4458-${Stage}-workflow-failed"
+      AlarmDescription: >-
+        An order or report workflow failed for a technical reason. If it stopped inside an undo step,
+        continue it with Redrive.
+      Namespace: !Sub "SE4458/${Stage}/Orders"
+      MetricName: FailedWorkflows
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
   # Any message here is an uploaded order that never started a workflow.
   LostOrderEventsAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -544,7 +643,10 @@ Resources:
                    ["...", "${CalculateTotalFunction}"],
                    ["...", "${ReserveInventoryFunction}"],
                    ["...", "${ProcessPaymentFunction}"],
+                   ["...", "${ConfirmPaymentFunction}"],
                    ["...", "${ConfirmOrderFunction}"],
+                   ["...", "${RefundPaymentFunction}"],
+                   ["...", "${ReleaseInventoryFunction}"],
                    ["...", "${RejectOrderFunction}"],
                    ["...", "${SendNotificationFunction}"],
                    ["...", "${BuildReportFunction}"]]}},

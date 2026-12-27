@@ -1,33 +1,64 @@
-"""Take stock for all items, all or nothing, BEFORE payment.
+"""Hold the stock for all products, all or nothing, BEFORE the payment.
 
 Input:  {order, executionId}
 Output: {reserved: True}
-Logic:  optional hook (only when SIMULATION_ENABLED): order.simulate.reserveDelaySeconds
-        -> wait min(n, 10) seconds before the transaction (makes the last-unit race
-        repeatable, X2).
-        One TransactWriteItems:
-          - per item: Update Products SET availableQuantity = availableQuantity - :q
-            CONDITION attribute_exists(productId) AND availableQuantity >= :q
-          - Update Orders SET stockReserved = true, reservedItems = [{productId, quantity}]
-            CONDITION status = PROCESSING AND executionId = :me AND stockReserved = false
-        On TransactionCanceledException, error.response["CancellationReasons"] has one entry per
-        item of the transaction, in the same order. Decide in this order:
-          1) any ConditionalCheckFailed -> GetItem Orders (ConsistentRead). stockReserved is true
-             and executionId is ours -> return {reserved: True} (our own repeated call).
-             This comes first: after we took the last unit ourselves, the Products condition
-             fails too, and the order would be rejected for no reason.
-          2) the Orders condition failed -> raise OrderStateError
-          3) a Products condition failed -> raise OutOfStockError (not retried -> RejectOrder,
-             reason INSUFFICIENT_STOCK, no payment ever made)
-          4) a transient reason -> raise TransientConflictError (retried by the workflow; the
-             codes are listed at that class in lib/errors.py)
-          5) anything else -> raise the error again
+Errors: OutOfStockError: a product has less stock than ordered. Nothing was taken.
+        OrderStateError: the order is not PROCESSING any more, or belongs to another workflow.
+        Both are final. TransientConflictError is retried.
 """
+import time
 from typing import Any
 
+from lib import db
+from lib.config import require_env, simulate_options
+from lib.errors import OrderStateError, OutOfStockError
 from lib.log import logger
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, bool]:
     logger.info("reserve-inventory", extra={"event": event})
-    raise NotImplementedError("reserve-inventory: see the contract above")
+    order, me = event["order"], event["executionId"]
+    wait_for_race_test(order)
+
+    codes = db.transact([take_product(item) for item in order["items"]] + [mark_as_held(order, me)])
+    if codes:
+        explain_refusal(codes, order["orderId"], me)
+    return {"reserved": True}
+
+
+def take_product(item: dict[str, Any]) -> dict[str, Any]:
+    return {"Update": {
+        "TableName": require_env("PRODUCTS_TABLE"), "Key": {"productId": item["productId"]},
+        "UpdateExpression": "SET availableQuantity = availableQuantity - :q",
+        "ConditionExpression": "availableQuantity >= :q",  # also false when there is no such product
+        "ExpressionAttributeValues": {":q": item["quantity"]}}}
+
+
+def mark_as_held(order: dict[str, Any], me: str) -> dict[str, Any]:
+    """Remember on the order what was taken, so that release-inventory can give it back."""
+    taken = [{"productId": item["productId"], "quantity": item["quantity"]} for item in order["items"]]
+    return {"Update": {
+        "TableName": require_env("ORDERS_TABLE"), "Key": {"orderId": order["orderId"]},
+        "UpdateExpression": "SET stockReserved = :yes, reservedItems = :taken",
+        "ConditionExpression": "#status = :processing AND executionId = :me AND stockReserved = :no",
+        "ExpressionAttributeNames": {"#status": "status"},
+        "ExpressionAttributeValues": {":yes": True, ":no": False, ":taken": taken,
+                                      ":processing": "PROCESSING", ":me": me}}}
+
+
+def explain_refusal(codes: list[str], order_id: str, me: str) -> None:
+    """Nothing was written. Return if the stock is already ours, otherwise raise the right error."""
+    # Look at the order first: after we took the last unit ourselves, the product is refused too.
+    row = db.read("ORDERS_TABLE", orderId=order_id) or {}
+    if row.get("executionId") == me and row.get("status") == "PROCESSING" and row["stockReserved"]:
+        return  # our own repeated call: the first answer was lost
+    if codes[-1] == db.CONDITION_FAILED:  # the order was the last write
+        raise OrderStateError(f"cannot hold stock for {order_id}: status {row.get('status')}")
+    raise OutOfStockError(f"not enough stock for {order_id}")
+
+
+def wait_for_race_test(order: dict[str, Any]) -> None:
+    """Test X2: two orders wait here, so that both want the last unit at the same moment."""
+    seconds = simulate_options(order).get("reserveDelaySeconds", 0)
+    if seconds:
+        time.sleep(min(seconds, 10))

@@ -24,7 +24,7 @@ def error_names_in_workflow() -> list[str]:
 
 
 def test_the_workflow_uses_our_errors():
-    assert "PaymentTemporaryError" in error_names_in_workflow()
+    assert "PaymentUnavailableError" in error_names_in_workflow()
 
 
 @pytest.mark.parametrize("name", error_names_in_workflow())

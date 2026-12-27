@@ -29,25 +29,28 @@ class OutOfStockError(Exception):
 class TransientConflictError(Exception):
     """A DynamoDB transaction met another write on the same item, or was throttled.
 
-    Retried by the workflow. Raise it when error.response["CancellationReasons"] contains one of
-    these codes: TransactionConflict, ThrottlingError, ProvisionedThroughputExceeded.
+    Raised by lib/db.py and retried by the workflow.
     """
 
 
 class OrderStateError(Exception):
-    """The order row is not in the state this step expects (it belongs to another execution)."""
+    """The order or its payment is not in the state this step expects. Not retried."""
 
 
-class PaymentTemporaryError(Exception):
-    """process-payment: the payment provider is temporarily unavailable. Retried with backoff."""
+class PaymentDeclinedError(Exception):
+    """process-payment: the card was refused. Not charged, not retried."""
 
 
-class PaymentPermanentError(Exception):
-    """process-payment: the payment was declined. Not retried."""
+class PaymentUnavailableError(Exception):
+    """process-payment: the payment service says it is busy. Not charged, retried 3 times."""
 
 
-class PaymentMismatchError(Exception):
-    """process-payment: a stored payment for this order has a different amount."""
+class PaymentNotFoundError(Exception):
+    """confirm-payment: there is no payment for this order. Not charged, nothing to refund."""
+
+
+class PaymentNotRefundedError(Exception):
+    """release-inventory: a payment is still there. The workflow refunds it first."""
 
 
 class ConfirmSimulatedError(Exception):

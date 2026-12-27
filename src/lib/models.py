@@ -48,7 +48,6 @@ class ValidationResult(TypedDict):
 class ClaimResult(TypedDict):
     claimed: bool
     existingStatus: str | None
-    stuck: bool  # the first execution of this order stopped before the end
 
 
 class CustomerCheck(TypedDict):
@@ -97,6 +96,7 @@ type RejectionReason = Literal[
     "INSUFFICIENT_STOCK",
     "PAYMENT_DECLINED",
     "PAYMENT_UNAVAILABLE",
+    "PAYMENT_NOT_FOUND",
     "PROCESSING_ERROR",
 ]
 
@@ -117,6 +117,7 @@ class Report(TypedDict):
     totalOrders: int
     successfulOrders: int
     rejectedOrders: int
+    technicalFailures: int  # part of rejectedOrders: our fault, not the customer's
     totalRevenue: Cents
     totalRevenueText: str
     currency: Literal["USD"]

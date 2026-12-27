@@ -1,32 +1,82 @@
-"""Summarise the orders that finished in the reporting window.
+"""Summarise the orders that finished in the reporting period.
 
-Input:  {input: {scheduledTime: ISO-8601}, executionId}  from EventBridge Scheduler, or
-        {input: {periodStart, periodEnd}, executionId} for a manual test run
-        (neither -> periodEnd = now, rounded down to the minute)
-Output: {periodStart, periodEnd, generatedAt, totalOrders, successfulOrders, rejectedOrders,
-         totalRevenue (cents), totalRevenueText: "1003.50", currency: "USD",
-         rejectedByReason: {reason: count}, s3Key}
-Logic:  window = [scheduledTime - REPORT_PERIOD_MINUTES, scheduledTime)  (start in, end out)
-        For each UTC date in the window: Query index byProcessedDate with
-        processedDate = :d AND processedAt BETWEEN :start AND :end; follow LastEvaluatedKey to
-        the end (boto3: use the "query" paginator). Never Scan.
-        BETWEEN includes both ends, so :end = to_iso(periodEnd - 1 ms). With periodEnd itself,
-        an order exactly on the edge would be counted in two reports.
-        successfulOrders = CONFIRMED, rejectedOrders = REJECTED, totalOrders = both.
-        totalRevenue = sum of stored totalAmount of CONFIRMED orders (not recomputed from
-        prices); int() it, DynamoDB returns Decimal.
-        totalRevenueText = format_cents(totalRevenue), for people reading the S3 file.
-        s3Key = reports/YYYY/MM/DD/report-<periodStart>-<periodEnd>.json, both times written as
-        20261224T200000Z (UTC, no colons), in the folder of the day of periodEnd. With only one of
-        the two, a manual report could get the name of a scheduled one and overwrite it.
-Keep the counting part a pure function and unit-test it locally.
+Input:  {input: {scheduledTime}, executionId}            from EventBridge Scheduler, or
+        {input: {periodStart, periodEnd}, executionId}   for a manual run
+        (neither: the period ends at the last full minute)
+Output: the report (see models.py) and s3Key, where the workflow stores it
+
+The period is [start, end): an order exactly on the edge is in one report, never in two.
 """
+from collections import Counter
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from lib import db
+from lib.config import require_env
 from lib.log import logger
 from lib.models import Report
+from lib.money import format_cents
+from lib.timestamps import now_iso, to_iso
+
+PAGE_SIZE = 500
+# The same reasons end the order workflow in OrderFailed (state RouteOutcome).
+TECHNICAL_REASONS = ("PROCESSING_ERROR", "PAYMENT_NOT_FOUND")
 
 
 def handler(event: dict[str, Any], context: Any) -> Report:
     logger.info("build-report", extra={"event": event})
-    raise NotImplementedError("build-report: see the contract above")
+    start, end = reporting_period(event["input"])
+    return {"periodStart": to_iso(start), "periodEnd": to_iso(end), "generatedAt": now_iso(),
+            **count_orders(finished_orders(start, end)), "s3Key": file_name(start, end)}
+
+
+def reporting_period(given: dict[str, str]) -> tuple[datetime, datetime]:
+    if "periodStart" in given and "periodEnd" in given:
+        return parse(given["periodStart"]), parse(given["periodEnd"])
+    if "scheduledTime" in given:  # the planned time, not the real one: a late start changes nothing
+        end = parse(given["scheduledTime"])
+    else:
+        end = datetime.now(UTC).replace(second=0, microsecond=0)
+    return end - timedelta(minutes=int(require_env("REPORT_PERIOD_MINUTES"))), end
+
+
+def parse(text: str) -> datetime:
+    return datetime.fromisoformat(text).astimezone(UTC)
+
+
+def finished_orders(start: datetime, end: datetime) -> Iterable[dict[str, Any]]:
+    """One query per day on the index. Never a scan: old orders cost nothing."""
+    last = end - timedelta(milliseconds=1)  # BETWEEN includes both ends
+    day = start.date()
+    while day <= last.date():
+        pages = db.client.get_paginator("query").paginate(
+            TableName=require_env("ORDERS_TABLE"), IndexName="byProcessedDate",
+            KeyConditionExpression="processedDate = :day AND processedAt BETWEEN :start AND :last",
+            ExpressionAttributeValues={":day": day.isoformat(), ":start": to_iso(start), ":last": to_iso(last)},
+            PaginationConfig={"PageSize": PAGE_SIZE})
+        for page in pages:
+            yield from page["Items"]
+        day += timedelta(days=1)
+
+
+def count_orders(orders: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    confirmed, revenue, reasons = 0, 0, Counter()
+    for order in orders:
+        if order["status"] == "CONFIRMED":
+            confirmed += 1
+            revenue += int(order["totalAmount"])  # the stored total: a new price changes nothing
+        else:
+            reasons[order["rejectionReason"]] += 1
+    rejected = reasons.total()
+    return {"totalOrders": confirmed + rejected, "successfulOrders": confirmed,
+            "rejectedOrders": rejected,
+            "technicalFailures": sum(reasons[reason] for reason in TECHNICAL_REASONS),
+            "totalRevenue": revenue,
+            "totalRevenueText": format_cents(revenue), "currency": "USD",
+            "rejectedByReason": dict(reasons)}
+
+
+def file_name(start: datetime, end: datetime) -> str:
+    """Both times are in the name, so a manual report never replaces a scheduled one."""
+    return f"reports/{end:%Y/%m/%d}/report-{start:%Y%m%dT%H%M%SZ}-{end:%Y%m%dT%H%M%SZ}.json"

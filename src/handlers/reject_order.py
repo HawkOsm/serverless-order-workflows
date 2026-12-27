@@ -1,68 +1,111 @@
-"""Compensation (saga step): undo what was done and set the order REJECTED.
+"""Undo step 3: set the order to REJECTED. Also stores files that never became an order.
 
-Used by two states: RejectOrder (claimed orders) and RecordInvalidOrder (unreadable or invalid
-files, and orders whose claim-order step failed).
-Input:  {state: <whole workflow document>, executionId}
-Output: {status: "REJECTED" | "CONFIRMED", reason, detail, total, processedAt}
-        (stored at $.outcome; total is 0 for a rejected order)
+Used by two states: RejectOrder, and RecordInvalidOrder (unreadable or invalid file, used order ID,
+or claim-order itself failed).
+Input:  {state: the whole workflow data, executionId}
+Output: {status: "REJECTED" | "CONFIRMED", reason, detail, total, processedAt}   (at $.outcome)
+Errors: OrderStateError: stock is still held. Every error is retried.
 
-1. Why is it rejected? Reason code, first match wins:
-  state.rejection.reason                                   -> that value
-  state.error.Error in OrderParseError, OrderLocationError,
-                       FileReplacedError                   -> UNREADABLE_FILE
-  state.validation.valid is False                          -> INVALID_ORDER
-  state.error.Error == "OrderIdConflictError"              -> ORDER_ID_CONFLICT
-  state.error.Error == "OutOfStockError"                   -> INSUFFICIENT_STOCK
-  state.error.Error == "PaymentPermanentError"             -> PAYMENT_DECLINED
-  state.error.Error == "PaymentTemporaryError"             -> PAYMENT_UNAVAILABLE
-  anything else                                            -> PROCESSING_ERROR
-  detail: INVALID_ORDER -> state.validation.reasons; INSUFFICIENT_STOCK from the Map -> the
-  productIds with available False; CUSTOMER_NOT_ELIGIBLE -> state.rejection.detail; else the
-  error name, state.error.Error.
-  Keep this mapping a pure function and unit-test it.
-
-2. Whose order is it? The DATABASE decides, not state.claim: the answer of claim-order can be lost.
-  a) state.validation.valid is True: PutItem Orders {orderId, customerId, contentHash,
-     status=REJECTED, rejectionReason, rejectionDetail, sourceKey, executionId, totalAmount=0,
-     processedAt, processedDate}
-     CONDITION attribute_not_exists(orderId). Written -> done, there is nothing to undo.
-  b) The ID is taken -> GetItem Orders (ConsistentRead). executionId is ours -> step 3.
-  c) The file never passed validation, or the row belongs to another execution: the file must not
-     use up or change a real order ID (README A18). The same PutItem without contentHash, with the
-     key "FILE#<s3 key>#<source.sequencer>" and the order ID as a normal attribute, orderIdInFile
-     (orderIdInFile and customerId only when they are strings of 1 to 64 characters).
-     If that key exists, it is the same upload (our own repeated call, or one event that arrived
-     twice): return the stored result.
-
-3. Our order: undo. Read Orders and Payments (ConsistentRead), then:
-  - Orders.status == REJECTED  -> return the stored result (repeated call)
-  - Orders.status == CONFIRMED -> return {status: "CONFIRMED", reason: None, total, processedAt}
-    with the stored values and change nothing (the confirmation succeeded and only its answer
-    was lost; do not undo it)
-  - PROCESSING -> one TransactWriteItems:
-      - Update Orders SET status=REJECTED, rejectionReason, rejectionDetail, totalAmount=0,
-        processedAt, processedDate
-        CONDITION status = PROCESSING AND executionId = :me
-                  AND stockReserved = <value just read>
-      - if stockReserved: per reservedItems, Update Products ADD availableQuantity :q
-      - if a payment was read with status CAPTURED: Update Payments SET status=REFUNDED,
-        refundedAt CONDITION status = CAPTURED
-        else: ConditionCheck Payments attribute_not_exists(orderId)
-    On a failed condition, read again and repeat the decision, at most 3 times. After that, and
-    for a transient reason, raise TransientConflictError: the workflow retries every error here.
-
-Take processedAt right before each write (the report counts by this time).
-Only the call that wrote REJECTED: put_metric("OrdersRejected", 1, reason=reason)
-(recorded under Service and under Service+Reason).
-Metrics: put_metric() from lib.metrics (CloudWatch Embedded Metric Format,
-         namespace METRICS_NAMESPACE, dimension Service=OrderProcessing).
+Whose order is it? The database decides, not the workflow data: the answer of claim-order can be
+lost after it wrote the row.
 """
 from typing import Any
 
+from botocore.exceptions import ClientError
+
+from lib import db
+from lib.errors import OrderStateError, TransientConflictError
 from lib.log import logger
+from lib.metrics import put_metric
 from lib.models import Outcome
+from lib.timestamps import now_iso
+from lib.undo import TRIES, rejection_reason
 
 
 def handler(event: dict[str, Any], context: Any) -> Outcome:
     logger.info("reject-order", extra={"event": event})
-    raise NotImplementedError("reject-order: see the contract above")
+    state, me = event["state"], event["executionId"]
+
+    if state.get("validation", {}).get("valid") is True:
+        order, validation = state["order"], state["validation"]
+        new_row = {"orderId": order["orderId"], "customerId": order["customerId"],
+                   "contentHash": validation["contentHash"], "stockReserved": False}
+        saved = save_new_rejection(new_row, state, me)
+        if saved:  # claim-order never wrote the order: nothing to undo
+            return saved
+        if db.read("ORDERS_TABLE", orderId=order["orderId"])["executionId"] == me:
+            return close_order(order["orderId"], state, me)
+    return save_file(state, me)
+
+
+def close_order(order_id: str, state: dict[str, Any], me: str) -> Outcome:
+    """PROCESSING or CANCELLING -> REJECTED. A finished order keeps its result."""
+    for _ in range(TRIES):
+        row = db.read("ORDERS_TABLE", orderId=order_id)
+        if row["status"] in ("CONFIRMED", "REJECTED"):
+            return stored_outcome(row)
+        if row["stockReserved"]:
+            raise OrderStateError(f"{order_id} still holds stock")
+
+        reason, detail = rejection_reason(state)
+        if "rejectionReason" in row:  # saved by the first undo step
+            reason, detail = row["rejectionReason"], row["rejectionDetail"]
+        now = now_iso()
+        try:
+            db.table("ORDERS_TABLE").update_item(
+                Key={"orderId": order_id},
+                UpdateExpression="SET #status = :rejected, rejectionReason = :reason, "
+                                 "rejectionDetail = :detail, totalAmount = :zero, "
+                                 "processedAt = :now, processedDate = :day",
+                ConditionExpression="#status = :seen AND executionId = :me AND stockReserved = :no",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":rejected": "REJECTED", ":reason": reason, ":detail": detail, ":zero": 0,
+                    ":now": now, ":day": now[:10], ":seen": row["status"], ":me": me, ":no": False})
+        except ClientError as error:
+            if db.is_condition_failure(error):
+                continue  # it changed since we looked: look again
+            raise
+        put_metric("OrdersRejected", 1, reason=reason)
+        return rejected(reason, detail, now)
+    raise TransientConflictError(f"{order_id} keeps changing")
+
+
+def save_file(state: dict[str, Any], me: str) -> Outcome:
+    """Store the file under its own key, so that it does not use up or change a real order ID."""
+    source, order = state["source"], state.get("order", {})
+    # One upload has one sequencer: the same event twice gives one row.
+    row = {"orderId": f"FILE#{source['key']}#{source['sequencer']}"}
+    for field, value in (("orderIdInFile", order.get("orderId")), ("customerId", order.get("customerId"))):
+        if isinstance(value, str) and 1 <= len(value) <= 64:
+            row[field] = value
+    return (save_new_rejection(row, state, me)
+            or stored_outcome(db.read("ORDERS_TABLE", orderId=row["orderId"])))
+
+
+def save_new_rejection(row: dict[str, Any], state: dict[str, Any], me: str) -> Outcome | None:
+    """None when there is already a row with this key."""
+    reason, detail = rejection_reason(state)
+    now = now_iso()
+    try:
+        db.table("ORDERS_TABLE").put_item(
+            Item={**row, "status": "REJECTED", "rejectionReason": reason, "rejectionDetail": detail,
+                  "totalAmount": 0, "sourceKey": state["source"]["key"], "executionId": me,
+                  "processedAt": now, "processedDate": now[:10]},
+            ConditionExpression="attribute_not_exists(orderId)")
+    except ClientError as error:
+        if db.is_condition_failure(error):
+            return None
+        raise
+    put_metric("OrdersRejected", 1, reason=reason)
+    return rejected(reason, detail, now)
+
+
+def rejected(reason: str, detail: Any, now: str) -> Outcome:
+    return {"status": "REJECTED", "reason": reason, "detail": detail, "total": 0, "processedAt": now}
+
+
+def stored_outcome(row: dict[str, Any]) -> Outcome:
+    return {"status": row["status"], "reason": row.get("rejectionReason"),
+            "detail": row.get("rejectionDetail"), "total": int(row["totalAmount"]),
+            "processedAt": row["processedAt"]}

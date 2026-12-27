@@ -1,29 +1,62 @@
 """Take ownership of the order ID (duplicate guard).
 
-Input:  {orderId, customerId, contentHash, source, executionId}   (source: S3Source in models.py)
-Output: {claimed, existingStatus, stuck}   (always all three: the workflow reads stuck first)
-Logic:  PutItem Orders {orderId, customerId, contentHash, status=PROCESSING, stockReserved=False,
-        executionId, sourceKey, createdAt} with condition attribute_not_exists(orderId).
-        On ConditionalCheckFailedException, GetItem (ConsistentRead):
-          - stored executionId == this executionId -> claimed=True (our own repeated call:
-            the first answer was lost, Step Functions called again)
-          - stored contentHash != this contentHash -> raise OrderIdConflictError: another order
-            with a used ID. The workflow stores its file as rejected (ORDER_ID_CONFLICT).
-          - otherwise the same order again -> claimed=False, existingStatus=<stored status>, and
-            UpdateItem ADD duplicateAttempts 1; put_metric("DuplicateOrders", 1).
-            stuck=True when the stored status is PROCESSING and createdAt is more than 2 hours ago
-            (TimeoutSeconds in order.asl.json): the first execution stopped before the end.
-            The counter is best effort: if this update fails (it can meet a transaction of the
-            order that is still running), log it and return claimed=False all the same.
-Metrics: put_metric() from lib.metrics (CloudWatch Embedded Metric Format,
-         namespace METRICS_NAMESPACE, dimension Service=OrderProcessing).
+Input:  {orderId, customerId, contentHash, source, executionId}
+Output: {claimed, existingStatus}
+        claimed=False: the same order again. The workflow stops without payment or stock change.
+Errors: OrderIdConflictError: another order with a used ID. Not retried.
+
+The database allows only one row per order ID, also when two files arrive at the same moment.
 """
 from typing import Any
 
+from botocore.exceptions import ClientError
+
+from lib import db
+from lib.errors import OrderIdConflictError
 from lib.log import logger
+from lib.metrics import put_metric
 from lib.models import ClaimResult
+from lib.timestamps import now_iso
 
 
 def handler(event: dict[str, Any], context: Any) -> ClaimResult:
     logger.info("claim-order", extra={"event": event})
-    raise NotImplementedError("claim-order: see the contract above")
+    order_id, me = event["orderId"], event["executionId"]
+
+    if save_new_order(event):
+        return {"claimed": True, "existingStatus": None}
+
+    row = db.read("ORDERS_TABLE", orderId=order_id)
+    if row["executionId"] == me:  # our own repeated call: the first answer was lost
+        return {"claimed": True, "existingStatus": None}
+    if row["contentHash"] != event["contentHash"]:
+        raise OrderIdConflictError(f"{order_id} belongs to another order")
+
+    put_metric("DuplicateOrders", 1)
+    try:
+        count_duplicate(order_id)
+    except ClientError:  # only a counter: a duplicate stays a duplicate without it
+        logger.warning("duplicate not counted", extra={"orderId": order_id, "executionId": me})
+    return {"claimed": False, "existingStatus": row["status"]}
+
+
+def save_new_order(event: dict[str, Any]) -> bool:
+    """False when the order ID is already taken."""
+    try:
+        db.table("ORDERS_TABLE").put_item(
+            Item={"orderId": event["orderId"], "customerId": event["customerId"],
+                  "contentHash": event["contentHash"], "status": "PROCESSING",
+                  "stockReserved": False, "executionId": event["executionId"],
+                  "sourceKey": event["source"]["key"], "createdAt": now_iso()},
+            ConditionExpression="attribute_not_exists(orderId)")
+        return True
+    except ClientError as error:
+        if db.is_condition_failure(error):
+            return False
+        raise
+
+
+def count_duplicate(order_id: str) -> None:
+    db.table("ORDERS_TABLE").update_item(
+        Key={"orderId": order_id}, UpdateExpression="ADD duplicateAttempts :one",
+        ExpressionAttributeValues={":one": 1})

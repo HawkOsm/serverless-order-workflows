@@ -1,5 +1,5 @@
 {
-  "Comment": "Order processing (Standard). Trigger: S3 Object Created under incoming/*.json via EventBridge. Design: docs/design.md section 6.1.",
+  "Comment": "Order processing (Standard). Trigger: S3 Object Created under incoming/*.json via EventBridge. Design: docs/step_pipeline.md.",
   "TimeoutSeconds": 7200,
   "StartAt": "CaptureSource",
   "States": {
@@ -151,11 +151,6 @@
       "Type": "Choice",
       "Choices": [
         {
-          "Variable": "$.claim.stuck",
-          "BooleanEquals": true,
-          "Next": "OrderStuck"
-        },
-        {
           "Variable": "$.claim.claimed",
           "BooleanEquals": false,
           "Next": "DuplicateIgnored"
@@ -207,7 +202,7 @@
                 "orderId.$": "$.order.orderId",
                 "executionId.$": "$$.Execution.Id"
               },
-              "MaxConcurrency": 10,
+              "MaxConcurrency": 5,
               "ItemProcessor": {
                 "ProcessorConfig": {
                   "Mode": "INLINE"
@@ -286,8 +281,7 @@
     "RejectUnavailable": {
       "Type": "Pass",
       "Parameters": {
-        "reason": "INSUFFICIENT_STOCK",
-        "detail": "see checks.products.items"
+        "reason": "INSUFFICIENT_STOCK"
       },
       "ResultPath": "$.rejection",
       "Next": "RejectOrder"
@@ -335,7 +329,7 @@
     "ReserveInventory": {
       "Type": "Task",
       "Resource": "${ReserveInventoryArn}",
-      "Comment": "One transaction takes stock for all items, before payment. OutOfStockError -> RejectOrder.",
+      "Comment": "One transaction holds the stock of all items, before the payment.",
       "Parameters": {
         "order.$": "$.order",
         "executionId.$": "$$.Execution.Id"
@@ -352,15 +346,6 @@
         },
         {
           "ErrorEquals": [
-            "TransientConflictError"
-          ],
-          "IntervalSeconds": 1,
-          "MaxAttempts": 6,
-          "BackoffRate": 2,
-          "JitterStrategy": "FULL"
-        },
-        {
-          "ErrorEquals": [
             "States.ALL"
           ],
           "IntervalSeconds": 1,
@@ -375,7 +360,7 @@
             "States.ALL"
           ],
           "ResultPath": "$.error",
-          "Next": "RejectOrder"
+          "Next": "ReleaseInventory"
         }
       ],
       "Next": "ProcessPayment"
@@ -383,7 +368,7 @@
     "ProcessPayment": {
       "Type": "Task",
       "Resource": "${ProcessPaymentArn}",
-      "Comment": "Simulated, idempotent on orderId. Temporary errors are retried; permanent ones are not.",
+      "Comment": "Simulated; an order can be paid only once. After an unknown error, ConfirmPayment looks if the customer was charged.",
       "Parameters": {
         "order.$": "$.order",
         "amount.$": "$.pricing.total",
@@ -395,27 +380,17 @@
       "Retry": [
         {
           "ErrorEquals": [
-            "PaymentPermanentError",
-            "PaymentMismatchError",
+            "PaymentDeclinedError",
             "OrderStateError"
           ],
           "MaxAttempts": 0
         },
         {
           "ErrorEquals": [
-            "PaymentTemporaryError"
+            "PaymentUnavailableError"
           ],
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
-          "BackoffRate": 2,
-          "JitterStrategy": "FULL"
-        },
-        {
-          "ErrorEquals": [
-            "TransientConflictError"
-          ],
-          "IntervalSeconds": 1,
-          "MaxAttempts": 6,
           "BackoffRate": 2,
           "JitterStrategy": "FULL"
         },
@@ -432,10 +407,65 @@
       "Catch": [
         {
           "ErrorEquals": [
+            "PaymentDeclinedError",
+            "PaymentUnavailableError"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        },
+        {
+          "ErrorEquals": [
             "States.ALL"
           ],
           "ResultPath": "$.error",
-          "Next": "RejectOrder"
+          "Next": "ConfirmPayment"
+        }
+      ],
+      "Next": "ConfirmPayment"
+    },
+    "ConfirmPayment": {
+      "Type": "Task",
+      "Resource": "${ConfirmPaymentArn}",
+      "Comment": "Reads the stored payment: is it there, with the right amount? Changes nothing.",
+      "Parameters": {
+        "orderId.$": "$.order.orderId",
+        "amount.$": "$.pricing.total",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.payment",
+      "TimeoutSeconds": 20,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "PaymentNotFoundError",
+            "OrderStateError"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 6,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "PaymentNotFoundError"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "RefundPayment"
         }
       ],
       "Next": "ConfirmOrder"
@@ -443,7 +473,7 @@
     "ConfirmOrder": {
       "Type": "Task",
       "Resource": "${ConfirmOrderArn}",
-      "Comment": "One transaction: OrderItems + CONFIRMED, checked against the captured payment.",
+      "Comment": "One transaction: order items + CONFIRMED, only if the payment is there.",
       "Parameters": {
         "order.$": "$.order",
         "pricing.$": "$.pricing",
@@ -455,18 +485,10 @@
       "Retry": [
         {
           "ErrorEquals": [
-            "ConfirmSimulatedError"
+            "ConfirmSimulatedError",
+            "OrderStateError"
           ],
           "MaxAttempts": 0
-        },
-        {
-          "ErrorEquals": [
-            "TransientConflictError"
-          ],
-          "IntervalSeconds": 1,
-          "MaxAttempts": 6,
-          "BackoffRate": 2,
-          "JitterStrategy": "FULL"
         },
         {
           "ErrorEquals": [
@@ -484,15 +506,78 @@
             "States.ALL"
           ],
           "ResultPath": "$.error",
-          "Next": "RejectOrder"
+          "Next": "RefundPayment"
         }
       ],
       "Next": "SendNotification"
     },
+    "RefundPayment": {
+      "Type": "Task",
+      "Resource": "${RefundPaymentArn}",
+      "Comment": "Undo step 1. The order becomes CANCELLING; a payment is refunded. If all tries fail, the run stops here and can be continued with Redrive.",
+      "Parameters": {
+        "state.$": "$",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.refund",
+      "TimeoutSeconds": 35,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 8,
+          "BackoffRate": 2,
+          "MaxDelaySeconds": 60,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "ReleaseInventory"
+    },
+    "ReleaseInventory": {
+      "Type": "Task",
+      "Resource": "${ReleaseInventoryArn}",
+      "Comment": "Undo step 2. Gives held stock back, but never while a payment is still there.",
+      "Parameters": {
+        "state.$": "$",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.release",
+      "TimeoutSeconds": 35,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "PaymentNotRefundedError"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 8,
+          "BackoffRate": 2,
+          "MaxDelaySeconds": 60,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "PaymentNotRefundedError"
+          ],
+          "ResultPath": "$.undoError",
+          "Next": "RefundPayment"
+        }
+      ],
+      "Next": "RejectOrder"
+    },
     "RejectOrder": {
       "Type": "Task",
       "Resource": "${RejectOrderArn}",
-      "Comment": "Compensation (saga): decides from the database; gives stock back, refunds, sets REJECTED. Keeps an order that is already CONFIRMED. No Catch on purpose: a run that stops here can be continued with Redrive.",
+      "Comment": "Undo step 3. Sets REJECTED with the first reason. Keeps an order that is already CONFIRMED.",
       "Parameters": {
         "state.$": "$",
         "executionId.$": "$$.Execution.Id"
@@ -618,6 +703,19 @@
           "Variable": "$.outcome.status",
           "StringEquals": "CONFIRMED",
           "Next": "OrderConfirmed"
+        },
+        {
+          "Or": [
+            {
+              "Variable": "$.outcome.reason",
+              "StringEquals": "PROCESSING_ERROR"
+            },
+            {
+              "Variable": "$.outcome.reason",
+              "StringEquals": "PAYMENT_NOT_FOUND"
+            }
+          ],
+          "Next": "OrderFailed"
         }
       ],
       "Default": "OrderRejected"
@@ -644,7 +742,7 @@
           "JitterStrategy": "FULL"
         }
       ],
-      "Next": "OrderRejected"
+      "Next": "RouteOutcome"
     },
     "OrderConfirmed": {
       "Type": "Succeed"
@@ -653,14 +751,16 @@
       "Type": "Succeed",
       "Comment": "Same order again: no payment, no stock change."
     },
-    "OrderStuck": {
-      "Type": "Fail",
-      "Error": "OrderStuck",
-      "Cause": "Same order again, but its first execution stopped before the order was finished. Continue that execution with Redrive (executionId in the Orders row)."
-    },
     "OrderRejected": {
       "Type": "Fail",
       "Error": "OrderRejected",
+      "CausePath": "$.outcome.reason",
+      "Comment": "A business reason, for example no stock or a declined card."
+    },
+    "OrderFailed": {
+      "Type": "Fail",
+      "Comment": "A technical problem. Everything was undone.",
+      "Error": "OrderFailed",
       "CausePath": "$.outcome.reason"
     }
   }

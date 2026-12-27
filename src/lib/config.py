@@ -1,8 +1,14 @@
 """Settings that come from the Lambda environment (template.yaml, Globals)."""
 import os
+from typing import Any
 
 # Failure hooks in order files ("simulate") work only when this is true. False in production.
 SIMULATION_ENABLED = os.environ.get("SIMULATION_ENABLED") == "true"
+
+
+def simulate_options(order: dict[str, Any]) -> dict[str, Any]:
+    """The test switch of this order. Always empty in production."""
+    return order.get("simulate", {}) if SIMULATION_ENABLED else {}
 
 
 def require_env(name: str) -> str:

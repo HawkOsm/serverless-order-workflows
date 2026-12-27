@@ -3,3 +3,5 @@
 # [crt] is needed when you sign in with `aws login`.
 boto3[crt]~=1.45
 pytest~=9.2
+# A simulated DynamoDB inside the tests. It checks conditions and transactions like the real one.
+moto[dynamodb]~=5.1
