@@ -12,7 +12,7 @@ class S3Source(TypedDict):
     bucket: str
     key: str
     size: int
-    etag: str  # which content the file had when it was uploaded
+    versionId: str  # which content: S3 keeps every version of a file
     sequencer: str  # which upload it was: the same when one event arrives twice
 
 

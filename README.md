@@ -45,7 +45,7 @@ whole cents (2500 = 25.00 USD), because floating-point numbers cannot hold every
 
 | Component | What it does here |
 |-----------|-------------------|
-| S3 orders bucket | Receives the order files under `incoming/` |
+| S3 orders bucket | Receives the order files under `incoming/`. It keeps every version of a file, so each upload is read as it was sent, also when two files have the same name |
 | EventBridge rule | Starts the order workflow, only for `incoming/*.json` in this bucket |
 | SQS dead-letter queue | Keeps upload events that could not be delivered, so no order is lost silently |
 | Order workflow (Step Functions) | Decides the order of the steps, the retries and the way back after an error |
@@ -176,10 +176,10 @@ Each row: scenario or ambiguity → decision → reason → where in the code �
 | A14 | Delivery charge | `EXPRESS` +15.00, `STANDARD` 0.00 | Spec names only the express charge | `calculate-total` | – |
 | A15 | Unknown customer or product | Customer not found → not eligible. Product not found → unavailable | Safer than accepting | `check-customer`, `check-product` | – |
 | A16 | End state of a rejected order | Stored as `REJECTED`, then the workflow ends in a Fail state | Rejections are visible as unsuccessful executions | `OrderRejected` | "Failed" includes business rejections |
-| A17 | Unreadable file, or a file that was replaced before it was read | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID. The content of a replaced file is lost (L12) |
+| A17 | Unreadable file | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID |
 | A18 | Under which key is an invalid order stored? | Always under a `FILE#…` key (as in A17), never under its order ID. The ID is kept in `orderIdInFile` | An invalid file must not damage a real order or use up its ID: the customer can correct the file and send it again with the same ID | `reject-order` | To find the row by order ID, search in `orderIdInFile` |
 | A19 | Technical error in the middle | Undo and reject with `PROCESSING_ERROR`. After an unknown payment error, first look if the customer was charged (`ConfirmPayment`). The workflow ends in `OrderFailed`, not `OrderRejected` | The order must not stay `PROCESSING`, and a paid order should not be thrown away | Catch `States.ALL` on every step | Customer must re-order with a new ID |
-| A20 | Test hooks in the order file | The optional `simulate` field triggers failures, only when the stack parameter `EnableSimulation` is `true` (default `false`) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Must be off in production |
+| A20 | Test hooks in the order file | The optional `simulate` field triggers failures, while the stack parameter `EnableSimulation` is `true` (the default) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Whoever can upload a file can make that order fail or wait, but cannot get it without paying. A real shop must switch it off |
 | A21 | Currency and time | One currency (USD). All timestamps in UTC | Spec uses `$`; UTC avoids daylight-saving problems | all | No multi-currency |
 
 ## 6. Deployment and configuration
@@ -192,7 +192,7 @@ BUCKET=se4458-deploy-$(aws sts get-caller-identity --query Account --output text
 aws s3 mb s3://$BUCKET
 aws cloudformation package --template-file template.yaml --s3-bucket $BUCKET --output-template-file packaged.yaml
 aws cloudformation deploy --template-file packaged.yaml --stack-name se4458-demo \
-  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --parameter-overrides EnableSimulation=true
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND
 python3 db/seed.py --stage demo --region eu-north-1 --reset
 aws s3 cp samples/t1_valid.json s3://<OrdersBucketName>/incoming/t1_valid.json
 ```
@@ -207,12 +207,14 @@ python -m pytest
 
 Stack parameters:
 
-- `EnableSimulation`: `true` for the test run. Otherwise the order files that simulate a failure or a
-  delay (T6, T7, X1, X2, X3, X5) are processed as normal orders. The default is `false`, as in
-  production.
+- `EnableSimulation`: `true` by default, so the order files that simulate a failure or a delay (T6, T7,
+  X1, X2, X3, X5) work. With `false` they are processed as normal orders. A real shop must use `false`.
 - `ReportScheduleExpression` and `ReportPeriodMinutes`: always change them together. Demo:
   `rate(5 minutes)` and `5`. Production: `cron(0 23 * * ? *)` and `1440`.
 - `ReportScheduleState`: `DISABLED` stops the reports. Set it after the demo.
+
+Wait 15 minutes after the first deployment before you upload a file: AWS needs this time to switch on
+file versions in the bucket.
 
 To delete everything, first empty the buckets, because AWS does not delete a bucket that still has
 files. Then delete the stack.
@@ -382,7 +384,7 @@ better solution is a small scheduled job that finds old open orders and undoes t
 | L9 | Normal rejections are also red in Step Functions (A16). Our alarm for failed workflows ignores them |
 | L10 | There was no load test |
 | L11 | If `send-notification` stops after sending and before saving `SENT`, the customer gets the message twice |
-| L12 | Every order needs its own file name. A second file with the same name, uploaded within seconds, can replace the first one before it is read. The first is then stored as rejected, but its content is lost |
+| L12 | The orders bucket keeps every version of every file. Old versions are never deleted, so storage grows |
 
 ## 11. Cost analysis
 

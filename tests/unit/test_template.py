@@ -46,3 +46,15 @@ def test_both_workflows_feed_the_failure_alarm(log_group):
     assert "MetricName: FailedWorkflows\n" in mine[0]
     assert all(end in mine[0] for end in ("ExecutionFailed", "ExecutionTimedOut", "ExecutionAborted"))
     assert "      MetricName: FailedWorkflows\n" in TEXT.split("  FailedWorkflowAlarm:\n")[1]
+
+
+def test_the_orders_bucket_keeps_every_version():
+    # load-order reads the uploaded version. Without versioning the event has no version ID.
+    bucket = re.search(r"^  OrdersBucket:\n(.*?)(?=^  \S)", TEXT, re.M | re.S).group(1)
+    assert "      VersioningConfiguration:\n        Status: Enabled\n" in bucket
+
+
+def test_the_test_switch_is_on_by_default():
+    # The order files that simulate a failure must work after a normal deployment.
+    switch = re.search(r"^  EnableSimulation:\n(.*?)(?=^  \S|^\S)", TEXT, re.M | re.S).group(1)
+    assert '    Default: "true"\n' in switch

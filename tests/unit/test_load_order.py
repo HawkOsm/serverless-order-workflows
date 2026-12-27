@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from handlers import load_order
-from lib.errors import FileReplacedError, OrderLocationError, OrderParseError
+from lib.errors import OrderLocationError, OrderParseError
 
 MAX_BYTES = 102400
 ORDER = {"orderId": "ORD-1", "customerId": "C-1", "items": [{"productId": "P-1", "quantity": 2}]}
@@ -33,13 +33,13 @@ def s3():
 
 
 def event(bucket="orders", key="incoming/a.json"):
-    source = {"bucket": bucket, "key": key, "size": 1, "etag": "abc", "sequencer": "1"}
+    source = {"bucket": bucket, "key": key, "size": 1, "versionId": "v1", "sequencer": "1"}
     return {"source": source, "executionId": "run-1"}
 
 
 def expect_read(s3, content: bytes, key="incoming/a.json"):
     s3.add_response("get_object", {"Body": io.BytesIO(content), "ContentLength": len(content)},
-                    {"Bucket": "orders", "Key": key, "IfMatch": '"abc"'})
+                    {"Bucket": "orders", "Key": key, "VersionId": "v1"})
 
 
 def test_returns_the_order_from_the_file(s3):
@@ -60,12 +60,6 @@ def test_uses_the_file_name_exactly_as_it_arrives(s3):
 def test_refuses_another_place_without_reading_it(s3, place):
     with pytest.raises(OrderLocationError):
         load_order.handler(event(**place), None)
-
-
-def test_a_replaced_file_is_not_read(s3):
-    s3.add_client_error("get_object", "PreconditionFailed", http_status_code=412)
-    with pytest.raises(FileReplacedError):
-        load_order.handler(event(), None)
 
 
 def test_other_s3_errors_stay_as_they_are_so_that_the_workflow_retries(s3):

@@ -46,7 +46,7 @@ def test_a_short_database_error_does_not_cost_the_customer_the_order(name):
 
 @pytest.mark.parametrize("name, error", [
     ("LoadOrder", "OrderLocationError"), ("LoadOrder", "OrderParseError"),
-    ("LoadOrder", "FileReplacedError"), ("ClaimOrder", "OrderIdConflictError"),
+    ("ClaimOrder", "OrderIdConflictError"),
     ("ReserveInventory", "OutOfStockError"), ("ReserveInventory", "OrderStateError"),
     ("ProcessPayment", "PaymentDeclinedError"), ("ProcessPayment", "OrderStateError"),
     ("ConfirmPayment", "PaymentNotFoundError"), ("ConfirmPayment", "OrderStateError"),
@@ -77,9 +77,9 @@ def test_the_report_is_stored_as_a_json_object():
 
 
 def test_load_order_knows_which_version_of_the_file_was_uploaded():
-    # A file name can be used twice: the etag says which content, the sequencer which upload.
+    # A file name can be used twice: the version ID says which content, the sequencer which upload.
     source = ORDER["States"]["CaptureSource"]["Parameters"]["source"]
-    assert source["etag.$"] == "$.detail.object.etag"
+    assert source["versionId.$"] == "$.detail.object['version-id']"
     assert source["sequencer.$"] == "$.detail.object.sequencer"
 
 

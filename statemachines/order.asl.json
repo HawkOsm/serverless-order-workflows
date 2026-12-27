@@ -5,13 +5,13 @@
   "States": {
     "CaptureSource": {
       "Type": "Pass",
-      "Comment": "Keep only the S3 location, size, etag (which content) and sequencer (which upload) from the EventBridge event.",
+      "Comment": "Keep only the S3 location, size, version ID (which content) and sequencer (which upload) from the EventBridge event.",
       "Parameters": {
         "source": {
           "bucket.$": "$.detail.bucket.name",
           "key.$": "$.detail.object.key",
           "size.$": "$.detail.object.size",
-          "etag.$": "$.detail.object.etag",
+          "versionId.$": "$.detail.object['version-id']",
           "sequencer.$": "$.detail.object.sequencer"
         }
       },
@@ -20,7 +20,7 @@
     "LoadOrder": {
       "Type": "Task",
       "Resource": "${LoadOrderArn}",
-      "Comment": "Refuses a wrong bucket, prefix, suffix, a file over 100 KB or one that was replaced after the upload; bad JSON raises OrderParseError.",
+      "Comment": "Refuses a wrong bucket, prefix, suffix, or a file over 100 KB; bad JSON raises OrderParseError.",
       "Parameters": {
         "source.$": "$.source",
         "executionId.$": "$$.Execution.Id"
@@ -31,8 +31,7 @@
         {
           "ErrorEquals": [
             "OrderLocationError",
-            "OrderParseError",
-            "FileReplacedError"
+            "OrderParseError"
           ],
           "MaxAttempts": 0
         },

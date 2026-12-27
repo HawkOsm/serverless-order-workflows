@@ -14,10 +14,6 @@ class OrderParseError(Exception):
     """load-order: not valid JSON, not a JSON object, or a field name twice in one object."""
 
 
-class FileReplacedError(Exception):
-    """load-order: another file was uploaded under the same name before this one was read."""
-
-
 class OrderIdConflictError(Exception):
     """claim-order: the order ID belongs to an order with other content. Not retried."""
 

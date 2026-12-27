@@ -2,12 +2,12 @@
 import os
 from typing import Any
 
-# Failure hooks in order files ("simulate") work only when this is true. False in production.
+# Failure hooks in order files ("simulate") work only when this is true. It is on by default (template.yaml).
 SIMULATION_ENABLED = os.environ.get("SIMULATION_ENABLED") == "true"
 
 
 def simulate_options(order: dict[str, Any]) -> dict[str, Any]:
-    """The test switch of this order. Always empty in production."""
+    """The test switch of this order. Empty when the switch is off."""
     return order.get("simulate", {}) if SIMULATION_ENABLED else {}
 
 

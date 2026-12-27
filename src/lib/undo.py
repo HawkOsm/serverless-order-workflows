@@ -11,7 +11,7 @@ from lib.models import RejectionReason
 
 TRIES = 3  # look, decide, write; after that the workflow retries the whole step
 
-UNREADABLE = ("OrderParseError", "OrderLocationError", "FileReplacedError")
+UNREADABLE = ("OrderParseError", "OrderLocationError")
 REASON_OF_ERROR: dict[str, RejectionReason] = {
     "OrderIdConflictError": "ORDER_ID_CONFLICT",
     "OutOfStockError": "INSUFFICIENT_STOCK",

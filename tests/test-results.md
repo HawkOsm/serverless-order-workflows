@@ -2,7 +2,7 @@
 
 ## Setup
 
-1. Deploy with `EnableSimulation=true`, then `python db/seed.py --stage demo --reset`.
+1. Deploy, wait 15 minutes (docs/aws-guide.md), then `python db/seed.py --stage demo --reset`.
    Seed stock: P100 = 100, P200 = 50, P300 = 10, P400 = 1, P500 = 0.
 2. Run the tests **in the order below**; the expected stock numbers depend on it.
 3. Upload with:

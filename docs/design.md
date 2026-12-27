@@ -144,7 +144,7 @@ in code that closes it.
 | Concurrent payment confirmations | Two payments or two confirmations for one order | `Payments` has `orderId` as key and is written with `attribute_not_exists(orderId)`. `Orders.status` moves `PROCESSING → CONFIRMED` only under the condition `status = PROCESSING`. | T8, X6 |
 | Uncertain payment recovery | Payment call timed out: was the customer charged? Or payment succeeded and a later step failed | A retry of `process-payment` returns the stored payment. After an unknown error, `confirm-payment` looks in the database: payment there → the order continues, not there → stock back. If a later step fails, `refund-payment`, `release-inventory` and `reject-order` run in this order. Each is one transaction, decides from the **database**, and is tried up to 9 times. If the order turns out to be `CONFIRMED` already, nothing is undone. | T6, X3, X5 |
 | Notification failure repeats payment | Retry of the whole flow after a notification error | Notification is the last step and has its own Catch. The Catch only records `notificationStatus = FAILED`. Nothing before it runs again. | X1 |
-| Potential gateway bypass | A path into the system that skips the intended checks, or a trigger that fires itself | Only way in: a `.json` file under `incoming/` in the orders bucket. `load-order` refuses any other bucket or prefix and a file over 100 KB (it checks the real size, not the one in the event), so a manually started execution cannot inject data. No Lambda or workflow role may write to the orders bucket, so recursion is impossible by IAM, not only by the filter. Reports go to a second bucket that sends no events. Lambdas have no URL or API. Test hooks (`simulate`) only work when the stack parameter `EnableSimulation` is `true`; the default is `false`. | X8 |
+| Potential gateway bypass | A path into the system that skips the intended checks, or a trigger that fires itself | Only way in: a `.json` file under `incoming/` in the orders bucket. `load-order` refuses any other bucket or prefix and a file over 100 KB (it checks the real size, not the one in the event), so a manually started execution cannot inject data. No Lambda or workflow role may write to the orders bucket, so recursion is impossible by IAM, not only by the filter. Reports go to a second bucket that sends no events. Lambdas have no URL or API. Test hooks (`simulate`) are on by default and can be switched off with the stack parameter `EnableSimulation`. They can only make an order fail or wait, never confirm it without a payment. | X8 |
 | Committed secret | AWS keys, passwords, account details in Git | No secrets exist: Lambdas use IAM roles, DynamoDB needs no password, names come from environment variables. `.gitignore` covers `.env`, `samconfig.toml`, `.aws/`. Test evidence uses execution **names**, not full ARNs (ARNs contain the account ID). A secret scan runs before the first push. | `git log` clean from first commit |
 
 ### 3.1 The five invariants
@@ -315,7 +315,7 @@ The workflow document grows as it moves. Every Task stores its result under its 
 (`ResultPath`), so later states can read earlier results:
 
 ```
-$.source        {bucket, key, size, etag, sequencer}        from the S3 event (CaptureSource)
+$.source        {bucket, key, size, versionId, sequencer}   from the S3 event (CaptureSource)
 $.order         the parsed order file                       LoadOrder
 $.validation    {valid, reasons[], contentHash}             ValidateOrder
 $.claim         {claimed, existingStatus}                   ClaimOrder
@@ -335,8 +335,8 @@ $.notification  {status, channel, sentAt}                   SendNotification
 
 | # | State | Type | What it does | Next |
 |---|-------|------|--------------|------|
-| 1 | `CaptureSource` | Pass | Keeps only bucket, key, size, etag (which content) and sequencer (which upload) from the event | 2 |
-| 2 | `LoadOrder` | Task | Reads the file. Refuses a wrong bucket/prefix, a file over 100 KB (also after parsing), or a file that was replaced after the upload (`IfMatch` with the etag). Bad JSON raises `OrderParseError` | 3; Catch → 16 |
+| 1 | `CaptureSource` | Pass | Keeps only bucket, key, size, version ID (which content) and sequencer (which upload) from the event | 2 |
+| 2 | `LoadOrder` | Task | Reads the file. Refuses a wrong bucket/prefix, or a file over 100 KB (also after parsing). Reads exactly the uploaded version (`VersionId`), so two files with the same name are two orders. Bad JSON raises `OrderParseError` | 3; Catch → 16 |
 | 3 | `ValidateOrder` | Task | Returns `{valid, reasons, contentHash}`. No database | 4; Catch → 16 |
 | 4 | `IsOrderValid` | **Choice** | `valid = false` → 16 | 5 |
 | 5 | `ClaimOrder` | Task | Conditional put of the `Orders` row, `status = PROCESSING`. `OrderIdConflictError` if the ID belongs to an order with other content. Retry 6× on any other error | 6; Catch → 16 |
@@ -411,7 +411,7 @@ only fail again.
 
   | Source | Reason code stored |
   |--------|--------------------|
-  | `OrderParseError`, wrong location, file too large, file replaced before it was read | `UNREADABLE_FILE` |
+  | `OrderParseError`, wrong location, file too large | `UNREADABLE_FILE` |
   | `validation.valid = false` | `INVALID_ORDER` |
   | `OrderIdConflictError` | `ORDER_ID_CONFLICT` |
   | Customer blocked or unknown | `CUSTOMER_NOT_ELIGIBLE` |
@@ -719,7 +719,8 @@ documented extension of the sample order (the spec allows extensions).
 The retry count comes from Step Functions (`$$.State.RetryCount`), so the test needs no extra
 table and gives the same result every time. The hooks are read only when the environment
 variable `SIMULATION_ENABLED` is `true` (stack parameter `EnableSimulation`). The default is
-`false`, and only a test stack sets it to `true`, so a customer cannot trigger failures or delays.
+`true`, so that the tests work after a normal deployment. The hooks can only make an order fail or wait,
+never confirm it without a payment. A real shop must set the parameter to `false`.
 
 ### 7.7 Prices and amounts
 
@@ -777,10 +778,10 @@ together.
 | A14 | Delivery charge | `EXPRESS` +15.00, `STANDARD` 0.00 | Spec names only the express charge | `calculate-total` | – |
 | A15 | Unknown customer or product | Customer not found → not eligible. Product not found → unavailable | Safer than accepting | `check-customer`, `check-product` | – |
 | A16 | End state of a rejected order | Stored as `REJECTED`, then the workflow ends in a Fail state | Rejections are visible as unsuccessful executions | `OrderRejected` | "Failed" includes business rejections |
-| A17 | Unreadable file, or a file that was replaced before it was read | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID. The content of a replaced file is lost (L12) |
+| A17 | Unreadable file | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID |
 | A18 | Under which key is an invalid order stored? | Always under a `FILE#…` key (as in A17), never under its order ID. The ID is kept in `orderIdInFile` | An invalid file must not damage a real order or use up its ID: the customer can correct the file and send it again with the same ID | `reject-order` | To find the row by order ID, search in `orderIdInFile` |
 | A19 | Technical error in the middle | Undo and reject with `PROCESSING_ERROR`. After an unknown payment error, first look if the customer was charged (`ConfirmPayment`). The workflow ends in `OrderFailed`, not `OrderRejected` | The order must not stay `PROCESSING`, and a paid order should not be thrown away | Catch `States.ALL` on every step | Customer must re-order with a new ID |
-| A20 | Test hooks in the order file | The optional `simulate` field triggers failures, only when the stack parameter `EnableSimulation` is `true` (default `false`) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Must be off in production |
+| A20 | Test hooks in the order file | The optional `simulate` field triggers failures, while the stack parameter `EnableSimulation` is `true` (the default) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Whoever can upload a file can make that order fail or wait, but cannot get it without paying. A real shop must switch it off |
 | A21 | Currency and time | One currency (USD). All timestamps in UTC | Spec uses `$`; UTC avoids daylight-saving problems | all | No multi-currency |
 
 Spec §6 lists nine example questions. They map to: A1, A2, A3, A4, A5, A6, A8, A9, A11.
@@ -868,13 +869,13 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
 | L9 | Rejections count as failed executions (A16) |
 | L10 | No large-scale load test was done (not required) |
 | L11 | If `send-notification` stops after sending and before it saves `SENT`, the next try sends the message again |
-| L12 | A second file uploaded under the same name within seconds can replace the first one before it is read. The first upload is then stored as rejected (`FileReplacedError`), but its content is lost. If the name is used again and the event of the first upload then arrives a second time, an order that was already processed also gets such a row, and the report counts it. Every order needs its own file name |
+| L12 | The orders bucket keeps every version of every file. Old versions are never deleted, so storage grows |
 
 ## 10. Test plan
 
 ### 10.1 Setup
 
-1. Deploy with `EnableSimulation=true`, then run `python db/seed.py --stage demo --reset`. Seed stock: P100 = 100, P200 = 50, P300 = 10, P400 = 1, P500 = 0.
+1. Deploy, wait 15 minutes for the file versions of the bucket, then run `python db/seed.py --stage demo --reset`. Seed stock: P100 = 100, P200 = 50, P300 = 10, P400 = 1, P500 = 0.
 2. Run the tests in the order below. The expected stock numbers depend on it.
 3. Upload with `aws s3 cp samples/<file> s3://<orders bucket>/incoming/<file>`.
 4. For each test record: input file, expected, actual, execution **name**, screenshot in

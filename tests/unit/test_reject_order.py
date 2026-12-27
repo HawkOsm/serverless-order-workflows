@@ -13,7 +13,6 @@ SOURCE = {"key": "incoming/a.json", "sequencer": "007"}
         {"productId": "P-1", "available": True}, {"productId": "P-2", "available": False}]}}}, ("INSUFFICIENT_STOCK", ["P-2"])),
     ({"error": {"Error": "OrderParseError"}}, ("UNREADABLE_FILE", "OrderParseError")),
     ({"error": {"Error": "OrderLocationError"}}, ("UNREADABLE_FILE", "OrderLocationError")),
-    ({"error": {"Error": "FileReplacedError"}}, ("UNREADABLE_FILE", "FileReplacedError")),
     ({"validation": {"valid": False, "reasons": ["items ..."]}}, ("INVALID_ORDER", ["items ..."])),
     ({"error": {"Error": "OrderIdConflictError"}}, ("ORDER_ID_CONFLICT", "OrderIdConflictError")),
     ({"error": {"Error": "OutOfStockError"}}, ("INSUFFICIENT_STOCK", "OutOfStockError")),

@@ -1,7 +1,7 @@
 # Demo video script (target 8 min)
 
-Each line maps to a required point in spec §9.2. The stack must be deployed with
-`EnableSimulation=true` (README §6). Prepare the uploads in advance; keep the
+Each line maps to a required point in spec §9.2. The test switch
+`EnableSimulation` must be on, which is the default (README §6). Prepare the uploads in advance; keep the
 Step Functions console, DynamoDB explorer, S3 console and the CloudWatch dashboard open in tabs.
 Crop or hide the account menu (it shows the account ID).
 

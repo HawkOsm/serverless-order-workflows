@@ -40,7 +40,7 @@ Use one region for everything: **Europe (Stockholm) eu-north-1**, at the top rig
    ```
 
    ```bash
-   aws cloudformation deploy --template-file packaged.yaml --stack-name se4458-demo --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --parameter-overrides EnableSimulation=true
+   aws cloudformation deploy --template-file packaged.yaml --stack-name se4458-demo --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND
    ```
 
 4. Open **CloudFormation → Stacks → se4458-demo**. Wait for the green `CREATE_COMPLETE`. The **Outputs**
@@ -50,6 +50,9 @@ Use one region for everything: **Europe (Stockholm) eu-north-1**, at the top rig
    ```bash
    python3 db/seed.py --stage demo --region eu-north-1 --reset
    ```
+
+6. Wait **15 minutes** before the first upload. The orders bucket keeps every version of a file, and AWS
+   needs up to 15 minutes to switch this on.
 
 If the stack turns red: open the **Events** tab, find the **first** line with `CREATE_FAILED`, and read its
 reason. Delete the stack before you try again.

@@ -1,22 +1,21 @@
 """Read the uploaded order file from S3 and parse it.
 
-Input:  {source: {bucket, key, size, etag, sequencer}, executionId}
+Input:  {source: {bucket, key, size, versionId, sequencer}, executionId}
 Output: the parsed order object (stored at $.order). Not checked yet: validate-order does that.
 Rules:  BEFORE get_object, refuse (raise OrderLocationError) when
           - bucket != ORDERS_BUCKET, or
           - key does not start with ORDERS_PREFIX or does not end with ".json".
         This stops a manually started execution from reading another location ("gateway bypass").
-        Read only the file that was uploaded: get_object(..., IfMatch=f'"{etag}"') (the event has
-        the etag without quotes). When another file has taken its name in the meantime, S3 answers
-        412 (ClientError, code "PreconditionFailed"): raise FileReplacedError. Without IfMatch both
-        executions would read the new file, and the first order would be lost without a trace.
+        Read exactly the version that was uploaded: get_object(..., VersionId=versionId). The bucket
+        keeps every version. Without the version ID, two files with the same name could both
+        read the second file, and the first order would be lost without a trace.
         AFTER get_object and before reading Body, refuse a file whose ContentLength is above
         MAX_ORDER_BYTES (100 KB). source.size is only information: a manual start can write any
         number there.
         Use the key exactly as it arrives. EventBridge delivers it plain (only direct S3
         notifications are URL-encoded); decoding would break file names with + or %.
-Errors: OrderLocationError, FileReplacedError, OrderParseError (not valid JSON, not a JSON object,
-        or a field name twice in one object).
+Errors: OrderLocationError, OrderParseError (not valid JSON, not a JSON object, or a field name
+        twice in one object).
         All are caught by the workflow and stored as UNREADABLE_FILE.
         json.loads keeps only the last value when a name comes twice: a second "items" list would
         silently replace the first one. So give it an object_pairs_hook that raises
@@ -37,10 +36,9 @@ import json
 from typing import Any
 
 import boto3
-from botocore.exceptions import ClientError
 
 from lib.config import require_env
-from lib.errors import FileReplacedError, OrderLocationError, OrderParseError
+from lib.errors import OrderLocationError, OrderParseError
 from lib.log import logger
 
 s3 = boto3.client("s3")  # made once, used by every call of this Lambda
@@ -69,15 +67,8 @@ def check_location(bucket: str, key: str) -> None:
 
 
 def read_file(source: dict[str, Any], max_bytes: int) -> bytes:
-    """Read the file, but only if it is still the one that was uploaded (same etag)."""
-    try:
-        response = s3.get_object(Bucket=source["bucket"], Key=source["key"],
-                                 IfMatch=f'"{source["etag"]}"')
-    except ClientError as error:
-        if error.response["Error"]["Code"] == "PreconditionFailed":
-            raise FileReplacedError(f"replaced after the upload: {source['key']}") from error
-        raise  # any other S3 error: the workflow tries again
-
+    """Read the version that was uploaded, also when a newer file has the same name."""
+    response = s3.get_object(Bucket=source["bucket"], Key=source["key"], VersionId=source["versionId"])
     size = response["ContentLength"]
     if size > max_bytes:
         raise OrderLocationError(f"file too big: {size} bytes")

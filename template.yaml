@@ -25,11 +25,11 @@ Parameters:
     Description: Set to DISABLED after recording the demo to stop charges.
   EnableSimulation:
     Type: String
-    Default: "false"
+    Default: "true"
     AllowedValues: ["true", "false"]
     Description: >
-      Set to true only for the tests. Then the optional "simulate" field in an order file can
-      trigger payment, confirmation and notification failures. Must be false in production.
+      When true, the optional "simulate" field in an order file can trigger payment, confirmation
+      and notification failures. On by default for the tests. A real shop must set it to false.
 
 Globals:
   Function:
@@ -59,6 +59,9 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "se4458-orders-${AWS::AccountId}-${Stage}"
+      # Two files with the same name are two versions, and load-order reads the right one.
+      VersioningConfiguration:
+        Status: Enabled
       NotificationConfiguration:
         EventBridgeConfiguration:
           EventBridgeEnabled: true
