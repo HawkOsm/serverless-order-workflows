@@ -1,7 +1,8 @@
 # Design: Serverless Order Processing (SE 4458 Assignment 3, Group A)
 
 This file holds the design decisions, the reasons for them, and the checklist of required features.
-The README gives the overview and refers to the sections of this file.
+The README gives the overview and refers to the sections of this file. The way through the steps and the
+undo is drawn in [step_pipeline.md](step_pipeline.md).
 
 ## 1. Goals
 
@@ -23,9 +24,9 @@ that proves it. Tick the last column while building.
 | B3 | Blocked customer → reject | `check-customer` + Choice `ChecksPassed` | T4 | ☐ |
 | B4 | Amount above $500 → 10% discount | `calculate-total` | T5, unit test | ☐ |
 | B5 | Express delivery → +$15 | `calculate-total` | T1 | ☐ |
-| B6 | Successful payment → confirm | `process-payment` → `confirm-order` | T1 | ☐ |
-| B7 | Temporary payment failure → retry | Retry on `ProcessPayment` for `PaymentTemporaryError` | T6 | ☐ |
-| B8 | Permanent payment failure → reject | Catch on `ProcessPayment` → `RejectOrder` | T7 | ☐ |
+| B6 | Successful payment → confirm | `process-payment` → `confirm-payment` → `confirm-order` | T1 | ☐ |
+| B7 | Temporary payment failure → retry | Retry on `ProcessPayment` for `PaymentUnavailableError` | T6 | ☐ |
+| B8 | Permanent payment failure → reject | Catch on `ProcessPayment` → `ReleaseInventory` → `RejectOrder` | T7 | ☐ |
 | B9 | Duplicate → no second payment, no second stock deduction | `claim-order` conditional put, Choice `IsDuplicate` | T8, X6 | ☐ |
 | B10 | Notification failure → handled, payment not repeated | Catch on `SendNotification` → `RecordNotificationFailure` | X1 | ☐ |
 | B11 | Completed order → inventory updated | `reserve-inventory` (takes stock), `confirm-order` (makes it final) | T9 | ☐ |
@@ -36,16 +37,16 @@ that proves it. Tick the last column while building.
 
 | # | Requirement | Where | Shown by | Done |
 |---|-------------|-------|----------|------|
-| C1 | At least 5 independent Lambdas, one responsibility each | `src/` (12 functions, table in §4.2) | Lambda console in video | ☐ |
+| C1 | At least 5 independent Lambdas, one responsibility each | `src/` (15 functions, table in §4.2) | Lambda console in video | ☐ |
 | C2 | Not one big Lambda | Orchestration is only in `statemachines/order.asl.json` | Graph view | ☐ |
 | C3 | Two Step Functions workflows | `statemachines/order.asl.json`, `statemachines/report.asl.json` | Video | ☐ |
-| C4 | Task states call Lambdas | 12 Lambda Task states in the order workflow (11 functions; `reject-order` is used by two states) | Graph view | ☐ |
+| C4 | Task states call Lambdas | 15 Lambda Task states in the order workflow (14 functions; `reject-order` is used by two states) | Graph view | ☐ |
 | C5 | Choice state | `IsOrderValid`, `IsDuplicate`, `ChecksPassed`, `RouteOutcome` | T2, T4, T8 | ☐ |
 | C6 | Parallel state | `RunChecks` (customer check ∥ product checks) | T1 graph | ☐ |
 | C7 | Map state over order items | `CheckEachItem` inside `RunChecks` | T5 (3 iterations) | ☐ |
 | C8 | Retry for temporary failures | `ProcessPayment` (payment); every Lambda Task (service errors and timeouts); every step before the notification that uses the database or S3 (any error that may pass); `ReserveInventory`, `ProcessPayment`, `ConfirmOrder` (transaction conflicts) | T6 | ☐ |
-| C9 | Catch for error handling | `LoadOrder`, `ValidateOrder`, `ClaimOrder`, `RunChecks`, `CalculateTotal`, `ReserveInventory`, `ProcessPayment`, `ConfirmOrder`, `SendNotification`, `RecordNotificationFailure` | T7, X1, X3 | ☐ |
-| C10 | Termination states | `OrderConfirmed` (Succeed), `DuplicateIgnored` (Succeed), `OrderRejected` (Fail), `OrderStuck` (Fail); report: `ReportStored` (Succeed), `ReportFailed` (Fail) | Executions list | ☐ |
+| C9 | Catch for error handling | `LoadOrder`, `ValidateOrder`, `ClaimOrder`, `RunChecks`, `CalculateTotal`, `ReserveInventory`, `ProcessPayment`, `ConfirmPayment`, `ConfirmOrder`, `ReleaseInventory`, `SendNotification`, `RecordNotificationFailure` | T7, X1, X3 | ☐ |
+| C10 | Termination states | `OrderConfirmed` (Succeed), `DuplicateIgnored` (Succeed), `OrderRejected` (Fail), `OrderFailed` (Fail); report: `ReportStored` (Succeed), `ReportFailed` (Fail) | Executions list | ☐ |
 | C11 | Standard or Express, justified | §7.1, README §9 Q1 | README | ☐ |
 | C12 | Order arrives as a JSON file in S3 | `OrdersBucket`, prefix `incoming/` | T1 | ☐ |
 | C13 | S3 generates an event | `EventBridgeConfiguration: EventBridgeEnabled: true` on `OrdersBucket` in `template.yaml` | Video | ☐ |
@@ -141,7 +142,7 @@ in code that closes it.
 | Concurrent bill calculation | Two executions work on the same order, or two orders take the same last unit | One execution owns an order: `claim-order` writes the row with `attribute_not_exists(orderId)`. Stock is taken with a condition `availableQuantity >= :q` in one transaction for all items. | T8, X2, X6 |
 | Unsafe payment confirmation matching | An order is confirmed without checking that the payment belongs to it and has the right amount | The `confirm-order` transaction contains a condition check on `Payments`: `status = CAPTURED AND amount = :total` for this `orderId`. It also requires `Orders.executionId` to be the current execution. | Code, X3 |
 | Concurrent payment confirmations | Two payments or two confirmations for one order | `Payments` has `orderId` as key and is written with `attribute_not_exists(orderId)`. `Orders.status` moves `PROCESSING → CONFIRMED` only under the condition `status = PROCESSING`. | T8, X6 |
-| Uncertain payment recovery | Payment call timed out: was the customer charged? Or payment succeeded and a later step failed | `process-payment` is idempotent on `orderId`: a retry returns the stored payment. Every error from `ClaimOrder` on goes to `reject-order`, which is tried up to 9 times. It decides from the **database**, not from the error: it gives stock back if stock was taken, refunds if a captured payment exists, and sets `REJECTED`, all in one transaction. If the order turns out to be `CONFIRMED` already, it does nothing and the workflow continues as confirmed. | T6, X3, X5 |
+| Uncertain payment recovery | Payment call timed out: was the customer charged? Or payment succeeded and a later step failed | A retry of `process-payment` returns the stored payment. After an unknown error, `confirm-payment` looks in the database: payment there → the order continues, not there → stock back. If a later step fails, `refund-payment`, `release-inventory` and `reject-order` run in this order. Each is one transaction, decides from the **database**, and is tried up to 9 times. If the order turns out to be `CONFIRMED` already, nothing is undone. | T6, X3, X5 |
 | Notification failure repeats payment | Retry of the whole flow after a notification error | Notification is the last step and has its own Catch. The Catch only records `notificationStatus = FAILED`. Nothing before it runs again. | X1 |
 | Potential gateway bypass | A path into the system that skips the intended checks, or a trigger that fires itself | Only way in: a `.json` file under `incoming/` in the orders bucket. `load-order` refuses any other bucket or prefix and a file over 100 KB (it checks the real size, not the one in the event), so a manually started execution cannot inject data. No Lambda or workflow role may write to the orders bucket, so recursion is impossible by IAM, not only by the filter. Reports go to a second bucket that sends no events. Lambdas have no URL or API. Test hooks (`simulate`) only work when the stack parameter `EnableSimulation` is `true`; the default is `false`. | X8 |
 | Committed secret | AWS keys, passwords, account details in Git | No secrets exist: Lambdas use IAM roles, DynamoDB needs no password, names come from environment variables. `.gitignore` covers `.env`, `samconfig.toml`, `.aws/`. Test evidence uses execution **names**, not full ARNs (ARNs contain the account ID). A secret scan runs before the first push. | `git log` clean from first commit |
@@ -152,7 +153,8 @@ An invariant is a statement that must be true at all times. These five are the c
 order flow. `tests/check_invariants.py` (extra, §10.3) checks them after the test run.
 
 1. Every order ID from a valid file has exactly one `Orders` row. Its status changes
-   `PROCESSING → CONFIRMED` or `PROCESSING → REJECTED` once, and never again.
+   to `CONFIRMED` or `REJECTED` once, and never again. (`CANCELLING` stands between `PROCESSING` and
+   `REJECTED` while something is undone.)
 2. `CONFIRMED` means: one `Payments` row with `status = CAPTURED` and `amount = totalAmount`;
    stock reduced exactly once; `OrderItems` rows written.
 3. `REJECTED` means: net stock change is zero; payment is absent or `REFUNDED`.
@@ -160,7 +162,7 @@ order flow. `tests/check_invariants.py` (extra, §10.3) checks them after the te
 5. There is at most one `Payments` row per order.
 
 The rule that makes them hold: **every write that changes stock, money or the status of an order is
-conditional on the `Orders` row** (`status = PROCESSING` and `executionId` = the current execution).
+conditional on the `Orders` row** (its status, and `executionId` = the current execution).
 The `Orders` row acts as the lock and the state record of the order. A late or repeated write always
 fails its condition and changes nothing.
 
@@ -182,10 +184,10 @@ fails its condition and changes nothing.
                        │ LoadOrder → ValidateOrder → ClaimOrder                    │
                        │ → Parallel[ CheckCustomer ∥ Map(CheckProduct per item) ]  │
                        │ → CalculateTotal → ReserveInventory → ProcessPayment      │
-                       │ → ConfirmOrder → SendNotification                         │
-                       │ any failure → RejectOrder (give stock back, refund)       │
+                       │ → ConfirmPayment → ConfirmOrder → SendNotification        │
+                       │ failure → RefundPayment → ReleaseInventory → RejectOrder  │
                        └───────────────────────────────────────────────────────────┘
-                              │ 11 Lambdas                       │ read / conditional write
+                              │ 14 Lambdas                       │ read / conditional write
                               ▼                                  ▼
                        CloudWatch Logs, X-Ray        DynamoDB: Customers, Products, Orders,
                                                                OrderItems, Payments
@@ -204,14 +206,14 @@ fails its condition and changes nothing.
 | EventBridge rule | Starts the order workflow for matching uploads only | `template.yaml` `OrderUploaded` |
 | SQS dead-letter queue | Keeps events that EventBridge could not deliver | `template.yaml` (`DeadLetterConfig` on the rule) |
 | Order workflow | Orchestration: order of steps, retries, error routes | `statemachines/order.asl.json` |
-| 11 order Lambdas | One business step each | `src/handlers/*.py` |
+| 14 order Lambdas | One business step each | `src/handlers/*.py` |
 | DynamoDB (5 tables) | All persistent data | `template.yaml`, `db/data-model.md` |
 | EventBridge Scheduler | Starts the report workflow on a schedule | `template.yaml` `ReportSchedule` |
 | Report workflow + 1 Lambda | Builds and stores the summary | `statemachines/report.asl.json`, `src/handlers/build_report.py` |
 | S3 reports bucket | Stores report files. Sends no events. | `template.yaml` `ReportsBucket` |
 | CloudWatch Logs, X-Ray | Monitoring | `template.yaml` |
 
-### 4.2 Lambda functions (12)
+### 4.2 Lambda functions (15)
 
 | Function | Single responsibility | Database access |
 |----------|-----------------------|-----------------|
@@ -223,8 +225,11 @@ fails its condition and changes nothing.
 | `calculate-total` | Subtotal, discount, delivery charge, total | none |
 | `reserve-inventory` | Take stock for all items, all or nothing | transaction on `Products` + `Orders` |
 | `process-payment` | Simulated payment, idempotent | transaction on `Payments` + check on `Orders` |
+| `confirm-payment` | Is the payment there, with the right amount? | read `Payments` |
 | `confirm-order` | Write order items and set `CONFIRMED` | transaction on `OrderItems` + `Orders` + check on `Payments` |
-| `reject-order` | Undo what was done and set `REJECTED` (compensation) | transaction on `Orders` + `Products` + `Payments`; put on `Orders` for a file that was never claimed |
+| `refund-payment` | Undo 1: refund a payment, if there is one | transaction on `Orders` + `Payments` |
+| `release-inventory` | Undo 2: give held stock back | transaction on `Orders` + `Products` + check on `Payments` |
+| `reject-order` | Undo 3: set `REJECTED`; store files that never became an order | update or put on `Orders` |
 | `send-notification` | Simulated customer message | read `Orders`, update `Orders.notificationStatus` |
 | `build-report` | Summary of a time window | query `Orders` index |
 
@@ -246,7 +251,7 @@ report's `totalRevenueText`).
 |-------|-----|------------|
 | `Customers` | `customerId` | `name`, `eligibilityStatus` (`ACTIVE` / `BLOCKED`) |
 | `Products` | `productId` | `name`, `unitPrice`, `availableQuantity` |
-| `Orders` | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate` |
+| `Orders` | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `CANCELLING` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate` |
 | `OrderItems` | `orderId` + `productId` | `name`, `quantity`, `unitPrice` (price at purchase), `lineTotal` |
 | `Payments` | `orderId` | `paymentId`, `amount`, `method`, `status` (`CAPTURED` / `REFUNDED`), `executionId`, `createdAt`, `refundedAt` |
 
@@ -259,10 +264,12 @@ Notes:
   that confirms the order, so an order can never be confirmed without its items.
 - `Payments` is our stand-in for the payment provider's ledger. The key is `orderId`, so a second
   payment for one order cannot exist.
-- `reservedItems` is stored on the order so that `reject-order` knows what to give back from the
+- `reservedItems` is stored on the order so that `release-inventory` knows what to give back from the
   database, without trusting the workflow input.
-- `stockReserved` means that stock was taken for this order. It stays `true` on a rejected order:
-  the write that set `REJECTED` also gave the stock back.
+- `stockReserved` means that the order holds stock. `release-inventory` sets it back to `false` in the
+  same transaction that gives the stock back.
+- `CANCELLING` means that the undo has started. From then on no payment and no stock is taken for the
+  order. The first undo step also stores the reason.
 - `status`, `name` and `method` are reserved words in DynamoDB. Expressions must use a placeholder
   for them, for example `#s` with `ExpressionAttributeNames={"#s": "status"}`.
 
@@ -280,8 +287,11 @@ The report queries one partition per day in its window. It never scans the table
 | `check-product` | `GetItem Products`, strongly consistent | – |
 | `reserve-inventory` | Transaction: `Update Products` per item (`availableQuantity − q`); `Update Orders` (`stockReserved=true`, `reservedItems`) | each product: `availableQuantity >= :q`; order: `status=PROCESSING AND executionId=:me AND stockReserved=false` |
 | `process-payment` | `GetItem Payments`; transaction: `Put Payments`; `ConditionCheck Orders` | payment: `attribute_not_exists(orderId)`; order: `status=PROCESSING AND executionId=:me` |
+| `confirm-payment` | `GetItem Payments` | – |
 | `confirm-order` | Transaction: `Put OrderItems` per item; `Update Orders` (`status=CONFIRMED`, amounts, `processedAt`); `ConditionCheck Payments` | order: `status=PROCESSING AND executionId=:me AND stockReserved=true`; payment: `status=CAPTURED AND amount=:total` |
-| `reject-order` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`status=REJECTED`); `Update Products` per reserved item (`+ q`); `Update Payments` (`REFUNDED`) or `ConditionCheck` that no payment exists | order: `status=PROCESSING AND executionId=:me AND stockReserved=<value just read>`; payment: `status=CAPTURED`, or `attribute_not_exists(orderId)` |
+| `refund-payment` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`CANCELLING`, reason); `Update Payments` (`REFUNDED`), or `ConditionCheck` that there is nothing to refund | order: status, `executionId` and `stockReserved` as just read; payment: `status=CAPTURED`, or not there or `REFUNDED` |
+| `release-inventory` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`CANCELLING`, `stockReserved=false`); `Update Products` per held item (`+ q`); `ConditionCheck Payments` | order: as above; payment: not there or `REFUNDED` |
+| `reject-order` | `GetItem Orders`; `UpdateItem Orders` (`REJECTED`, reason) | status and `executionId` as just read, `stockReserved=false` |
 | `reject-order`, order not claimed by this execution | `PutItem Orders` (`status=REJECTED`), under the order ID or a `FILE#…` key | `attribute_not_exists(orderId)` |
 | `send-notification` | `GetItem Orders`; `Update Orders` (`notificationStatus=SENT`) | `executionId=:me` |
 | `RecordNotificationFailure` (no Lambda) | `Update Orders` (`notificationStatus=FAILED`) | `executionId=:me`, and `notificationStatus` is not `SENT` |
@@ -308,16 +318,17 @@ The workflow document grows as it moves. Every Task stores its result under its 
 $.source        {bucket, key, size, etag, sequencer}        from the S3 event (CaptureSource)
 $.order         the parsed order file                       LoadOrder
 $.validation    {valid, reasons[], contentHash}             ValidateOrder
-$.claim         {claimed, existingStatus, stuck}            ClaimOrder
+$.claim         {claimed, existingStatus}                   ClaimOrder
 $.checks        {customer{customerId,eligible,status},      RunChecks (Parallel)
                  products{items[], anyUnavailable}}
 $.pricing       {items[{productId,name,quantity,unitPrice,  CalculateTotal
                  lineTotal}], subtotal, discount,
                  deliveryCharge, total, currency}
 $.reservation   {reserved}                                  ReserveInventory
-$.payment       {paymentId, status, amount}                 ProcessPayment
+$.payment       {paymentId, status, amount}                 ProcessPayment, then ConfirmPayment
 $.rejection     {reason, detail}                            a Pass state before rejection
 $.error         {Error, Cause}                              any Catch
+$.undoError     {Error, Cause}                              Catch of ReleaseInventory (keeps $.error)
 $.outcome       {status, reason, total, processedAt}        ConfirmOrder or RejectOrder (also: detail)
 $.notification  {status, channel, sentAt}                   SendNotification
 ```
@@ -329,20 +340,23 @@ $.notification  {status, channel, sentAt}                   SendNotification
 | 3 | `ValidateOrder` | Task | Returns `{valid, reasons, contentHash}`. No database | 4; Catch → 16 |
 | 4 | `IsOrderValid` | **Choice** | `valid = false` → 16 | 5 |
 | 5 | `ClaimOrder` | Task | Conditional put of the `Orders` row, `status = PROCESSING`. `OrderIdConflictError` if the ID belongs to an order with other content. Retry 6× on any other error | 6; Catch → 16 |
-| 6 | `IsDuplicate` | **Choice** | `stuck = true` → `OrderStuck`. `claimed = false` → `DuplicateIgnored` | 7 |
+| 6 | `IsDuplicate` | **Choice** | `claimed = false` → `DuplicateIgnored` | 7 |
 | 7 | `RunChecks` | **Parallel** | Branch A: `CheckCustomer`. Branch B: `CheckEachItem` | 8; Catch → 14 |
 | 7a | `CheckCustomer` | Task | `{eligible, status}` from `Customers` | – |
-| 7b | `CheckEachItem` | **Map** | One `CheckProduct` per item, up to 10 at once | – |
+| 7b | `CheckEachItem` | **Map** | One `CheckProduct` per item, up to 5 at once | – |
 | 7c | `CheckProduct` | Task | `{productId, name, quantity, unitPrice, availableQuantity, available}` from `Products` | – |
 | 8 | `ChecksPassed` | **Choice** | Customer not eligible → `RejectBlockedCustomer` (Pass) → 14. Any item unavailable → `RejectUnavailable` (Pass) → 14 | 9 |
 | 9 | `CalculateTotal` | Task | Totals from the price snapshot. No database | 10; Catch → 14 |
-| 10 | `ReserveInventory` | Task | One transaction takes stock for all items. `OutOfStockError` if any condition fails | 11; Catch → 14 |
-| 11 | `ProcessPayment` | Task | Simulated, idempotent payment. **Retry** on `PaymentTemporaryError` | 12; Catch → 14 |
-| 12 | `ConfirmOrder` | Task | One transaction: order items + `CONFIRMED`, with the payment check | 13; Catch → 14 |
+| 10 | `ReserveInventory` | Task | One transaction holds stock for all items. `OutOfStockError` if a product has too little | 11; Catch → 14b |
+| 11 | `ProcessPayment` | Task | Simulated payment, once per order. **Retry** on `PaymentUnavailableError` | 11b; Catch: declined or unavailable → 14b, any other error → 11b |
+| 11b | `ConfirmPayment` | Task | Reads the stored payment and checks the amount. Changes nothing | 12; Catch: `PaymentNotFoundError` → 14b, any other error → 14a |
+| 12 | `ConfirmOrder` | Task | One transaction: order items + `CONFIRMED`, with the payment check | 13; Catch → 14a |
 | 13 | `SendNotification` | Task | Simulated message for the confirmed or rejected order. Retry 2× | 15; Catch → `RecordNotificationFailure` → 15 (also when that step fails) |
-| 14 | `RejectOrder` | Task | `reject-order`: give stock back, refund, set `REJECTED`. Writes `$.outcome`. Retry 8× on any error | 13; no Catch (see below) |
-| 15 | `RouteOutcome` | **Choice** | `$.outcome.status = CONFIRMED` → `OrderConfirmed`, else `OrderRejected` | end |
-| 16 | `RecordInvalidOrder` | Task | Same Lambda `reject-order`, for files without a claim: unreadable, invalid, order ID used by another order, or `ClaimOrder` itself failed. No notification. Retry 8× on any error | `OrderRejected`; no Catch |
+| 14a | `RefundPayment` | Task | Undo 1: order `CANCELLING`, payment `REFUNDED` if there is one. Retry 8× on any error | 14b; no Catch (see below) |
+| 14b | `ReleaseInventory` | Task | Undo 2: order `CANCELLING`, stock back. Retry 8× | 14; Catch: `PaymentNotRefundedError` → 14a |
+| 14 | `RejectOrder` | Task | Undo 3: set `REJECTED` with the first reason. Writes `$.outcome`. Retry 8× | 13; no Catch |
+| 15 | `RouteOutcome` | **Choice** | `CONFIRMED` → `OrderConfirmed`. Reason `PROCESSING_ERROR` or `PAYMENT_NOT_FOUND` → `OrderFailed`. Else `OrderRejected` | end |
+| 16 | `RecordInvalidOrder` | Task | Same Lambda `reject-order`, for files without a claim: unreadable, invalid, order ID used by another order, or `ClaimOrder` itself failed. No notification. Retry 8× on any error | 15; no Catch |
 
 Terminal states:
 
@@ -350,10 +364,10 @@ Terminal states:
 |-------|------|---------|
 | `OrderConfirmed` | Succeed | Order paid, stock updated, result stored |
 | `DuplicateIgnored` | Succeed | The same order came again. Nothing was charged or changed |
-| `OrderStuck` | Fail | The same order came again, but the first one is still `PROCESSING` after more than 2 hours, the time limit of the workflow. Its execution has stopped halfway; somebody must continue it with Redrive |
+| `OrderFailed` | Fail (`Error: OrderFailed`, `Cause:` the reason code) | A technical problem. Everything was undone and the order is stored as rejected |
 | `OrderRejected` | Fail (`Error: OrderRejected`, `Cause:` the reason code) | Business rejection, stored in the database first |
 
-There is no Fail state behind `RejectOrder` and `RecordInvalidOrder`, on purpose. If one of them
+There is no Fail state behind the undo steps and `RecordInvalidOrder`, on purpose. If one of them
 fails 9 times, the execution stops **in** that step. A stopped execution can be continued from the
 failed step for 14 days (**Redrive** in the console). With a Fail state behind it, a redrive would
 only fail again.
@@ -380,19 +394,20 @@ only fail again.
      because every Lambda gives the same result when it is called twice (see the table below).
      A short DynamoDB or S3 error arrives under its own name, for example `InternalServerError`. So
      `LoadOrder`, `ClaimOrder`, `CheckCustomer`, `CheckProduct`, `ReserveInventory`,
-     `ProcessPayment` and `ConfirmOrder` retry **every** error 6 times (`States.ALL`). Without
+     `ProcessPayment`, `ConfirmPayment` and `ConfirmOrder` retry **every** error 6 times (`States.ALL`). Without
      this, one short error after the payment would reject and refund a good order. Errors that stay
-     the same however often we try (`OutOfStockError`, `PaymentPermanentError`, a broken file, a
+     the same however often we try (`OutOfStockError`, `PaymentDeclinedError`, a broken file, a
      used order ID) stand before it with `MaxAttempts: 0`.
-  2. `ProcessPayment` retries `PaymentTemporaryError` 3 times, starting at 2 s.
-  3. `ReserveInventory`, `ProcessPayment` and `ConfirmOrder` retry `TransientConflictError` 6 times:
-     two transactions touched the same item at the same time, or DynamoDB was throttled.
-  4. `RejectOrder` and `RecordInvalidOrder` retry **every** error 8 times, with up to 60 s between
+  2. `ProcessPayment` retries `PaymentUnavailableError` 3 times, starting at 2 s.
+  3. `TransientConflictError` (two transactions touched the same item at the same time, or DynamoDB was
+     throttled) is one of these errors, so it is retried 6 times too.
+  4. `RefundPayment`, `ReleaseInventory`, `RejectOrder` and `RecordInvalidOrder` retry **every** error 8 times, with up to 60 s between
      two tries. They are the last line of defence: if they give up, an order stays half done.
 - **Catch.** An error that is left after the retries leads to `RecordInvalidOrder` (up to and
-  including `ClaimOrder`) or to `RejectOrder` (from `RunChecks` on). Both call `reject-order`. After a
+  including `ClaimOrder`) or to the undo step it needs (from `RunChecks` on, see the table above). After a
   failed `ClaimOrder` nobody is notified, because the ID may belong to somebody else's order.
-  The Catch stores the error in `$.error`. `reject-order` turns it into a reason code:
+  The Catch stores the error in `$.error`. The first undo step turns it into a reason code and stores it
+  (`rejection_reason` in `src/lib/undo.py`):
 
   | Source | Reason code stored |
   |--------|--------------------|
@@ -401,8 +416,9 @@ only fail again.
   | `OrderIdConflictError` | `ORDER_ID_CONFLICT` |
   | Customer blocked or unknown | `CUSTOMER_NOT_ELIGIBLE` |
   | Item unavailable, or `OutOfStockError` at reservation | `INSUFFICIENT_STOCK` |
-  | `PaymentPermanentError` | `PAYMENT_DECLINED` |
-  | `PaymentTemporaryError` after all retries | `PAYMENT_UNAVAILABLE` |
+  | `PaymentDeclinedError` | `PAYMENT_DECLINED` |
+  | `PaymentUnavailableError` after all retries | `PAYMENT_UNAVAILABLE` |
+  | `PaymentNotFoundError` | `PAYMENT_NOT_FOUND` |
   | Anything else | `PROCESSING_ERROR` |
 
 - **Size limit.** The data of a state may have at most 256 KB. Above that, Step Functions stops with
@@ -410,9 +426,9 @@ only fail again.
   half done. So `load-order` checks the size of the file and, after parsing, the size of the order.
 - **Timeouts.** Each Task has `TimeoutSeconds` a little above its Lambda timeout. The whole
   workflow has `TimeoutSeconds: 7200`. That limit cannot be caught, so it must be above the longest
-  possible run: about 62 minutes, when every call reaches its time limit and all retries are used.
+  possible run: about 88 minutes, when every call reaches its time limit and all retries are used.
 
-`RejectOrder` and `RecordInvalidOrder` receive the **whole** workflow document (`"state.$": "$"`)
+The undo steps and `RecordInvalidOrder` receive the **whole** workflow document (`"state.$": "$"`)
 plus the execution ID. Reason: after an early failure many fields do not exist, and a JSONPath
 that points to a missing field would itself fail.
 
@@ -424,9 +440,10 @@ fail and not act twice.
 |--------|--------------------|
 | `claim-order` | The put fails. It reads the row: same `executionId` → `claimed = true` (it is our own retry). Other execution, same content → `claimed = false`, and `duplicateAttempts` is increased by 1 (if that fails, only the counter is wrong) |
 | `reserve-inventory` | A condition fails. It reads the `Orders` row **first**: `stockReserved = true` and ours → return success, take nothing more. Only after that a failed stock condition means `OutOfStockError`: when we took the last unit ourselves, that condition fails too |
-| `process-payment` | Step 1 finds our own stored payment (same `executionId`, same amount) → return it. The failure hooks come **after** this check. If the transaction fails, it looks for the payment once more |
+| `process-payment` | It first looks for our own stored payment (same `executionId`) → return it. The failure hooks come **after** this check. If the transaction fails, it looks once more |
 | `confirm-order` | The order condition fails. It reads the row: `CONFIRMED` and ours → return the stored result |
-| `reject-order` | It finds the row by order ID and `executionId`, not by `$.claim`, because the answer of `claim-order` can be lost too. `REJECTED` → return it. `CONFIRMED` → return `CONFIRMED` (the confirmation had succeeded; do not undo it) |
+| `refund-payment`, `release-inventory` | They read the order and the payment again. Nothing left to undo → success. `CONFIRMED` → nothing is undone (only the answer of `confirm-order` was lost) |
+| `reject-order` | It finds the row by order ID and `executionId`, because the answer of `claim-order` can be lost too. `REJECTED` or `CONFIRMED` → return the stored result |
 | `send-notification` | It reads the row first: `SENT` and ours → return the stored result and send nothing |
 
 **Entry path and recursion** (the "gateway bypass" question)
@@ -499,6 +516,7 @@ This is for testing only; T11 must be shown with the automatic run.
   "totalOrders": 7,
   "successfulOrders": 4,
   "rejectedOrders": 3,
+  "technicalFailures": 0,
   "totalRevenue": 100350,
   "totalRevenueText": "1003.50",
   "currency": "USD",
@@ -509,6 +527,10 @@ This is for testing only; T11 must be shown with the automatic run.
 
 The first five required fields are `totalOrders`, `successfulOrders`, `rejectedOrders`,
 `totalRevenue`, `generatedAt`. The rest is extra.
+
+`technicalFailures` is a part of `rejectedOrders`, not a third group. It counts the orders that failed
+because of our system (`PROCESSING_ERROR`, `PAYMENT_NOT_FOUND`), the same orders that end in
+`OrderFailed`. So `total = successful + rejected` still holds.
 
 ### 6.4 Monitoring
 
@@ -528,11 +550,15 @@ The first five required fields are `totalOrders`, `successfulOrders`, `rejectedO
   `OrdersRejected` with and without a `Reason` dimension (`reject-order`), `DuplicateOrders`
   (`claim-order`). No extra IAM permission is needed: the metrics come from the log lines.
 - **Dashboard** `se4458-<stage>-orders` (`template.yaml`): executions, p50/p95 duration,
-  confirmed vs rejected, revenue, errors of all 12 Lambdas, report runs. With the logs and the X-Ray
+  confirmed vs rejected, revenue, errors of all 15 Lambdas, report runs. With the logs and the X-Ray
   traces, all three pillars of observability are covered: metrics, logs and traces.
 - **Alarms.** `rejection-spike`: more than 20 rejections in 5 minutes. A broken upstream system that
   sends bad files usually shows up this way.
   `order-events-in-dlq`: any upload event EventBridge could not deliver.
+  `workflow-failed`: an order or report workflow failed for a technical reason, ran out of time or was
+  stopped by hand. It does not use the AWS metric `ExecutionsFailed`, because normal rejections count
+  there too (A16). Two metric filters read the workflow logs and leave `OrderRejected` out. The alarms
+  are visible in CloudWatch; they send no email.
 
 ## 7. Key decisions and trade-offs
 
@@ -557,13 +583,13 @@ Decision: **Standard**, for three reasons.
 Cost at 100,000 orders/hour (rough; AWS price list of December 2026, the same prices in us-east-1
 and eu-north-1):
 
-- A two-item order passes about 20 states. Standard costs $0.025 per 1,000 transitions.
-  100,000 × 20 = 2,000,000 transitions/hour ≈ **$50/hour**, or $0.0005 per order.
+- A two-item order passes about 21 states. Standard costs $0.025 per 1,000 transitions.
+  100,000 × 21 = 2,100,000 transitions/hour ≈ **$53/hour**, or $0.0005 per order.
 - Express costs $1 per million requests plus a charge for memory and time, about $0.50 for this
   load: together under **$1/hour**. So Express is roughly 50–100 times cheaper.
 - Lambda and DynamoDB together are a few dollars per hour. The transitions are the main cost.
 
-$50 per peak hour is small against the value of 100,000 orders. If cost mattered more, the
+$53 per peak hour is small against the value of 100,000 orders. If cost mattered more, the
 read-only part (`RunChecks`, `CalculateTotal`) could move into a nested Express workflow, and
 the payment part would stay Standard. We do not implement this.
 
@@ -595,15 +621,15 @@ The simplest design reduces stock **after** payment. We take it before payment i
 | Two buyers, last unit | Both are charged. The loser is refunded | The loser is rejected **before** payment. No charge |
 | Undo step when something fails | Refund money (slow, costs fees with a real provider) | Give stock back (our own table, instant) |
 | Crash in the middle leaves | A charged customer without an order | Stock held without an order |
-| States | one fewer | one more (`ReserveInventory`) |
+| States | fewer | more (`ReserveInventory`, `ReleaseInventory`) |
 
 Decision: **B**. This is the "temporary reservation / hold" solution from the lecture. It also
 follows the usual saga rule: put the steps that are easy to undo first, and the step that is
 hard to undo (payment) as late as possible.
 
 How it stays true to the spec ("update inventory for successfully processed orders"):
-a failed order always gives its stock back in the same transaction that rejects it. So only
-successful orders change the stock permanently. T7 shows stock unchanged after a failed
+a failed order always gives its stock back before it is rejected (`reject-order` refuses an order
+that still holds stock). So only successful orders change the stock permanently. T7 shows stock unchanged after a failed
 payment; T9 shows it reduced after a success.
 
 The early check in the Map is kept. It gives a fast rejection with the product name, and it is
@@ -612,7 +638,7 @@ what guarantees the stock.
 
 Limitation: we do not keep a separate "reserved" counter on the product. The hold is recorded
 on the order (`stockReserved`, `reservedItems`). If an execution dies without reaching
-`RejectOrder`, that stock stays held (§9.1, L3).
+`ReleaseInventory`, that stock stays held (§9.1, L3).
 
 ### 7.4 Saga with orchestration
 
@@ -627,20 +653,22 @@ transaction"). There is no single big transaction across services.
 
 | Step | Compensation |
 |------|--------------|
-| `ClaimOrder` (row `PROCESSING`) | set `REJECTED` |
-| `ReserveInventory` (stock taken) | give stock back |
-| `ProcessPayment` (payment captured) | refund |
+| `ClaimOrder` (row `PROCESSING`) | `RejectOrder` |
+| `ReserveInventory` (stock held) | `ReleaseInventory` |
+| `ProcessPayment` (payment captured) | `RefundPayment` |
 | `ConfirmOrder` | none: this is the point of no return |
 | `SendNotification` | none: failure is only recorded |
 
-All three compensations are done by one Lambda, `reject-order`, in **one transaction**. So the
-order status, the stock and the payment can never disagree. It looks at the database to see
-what was done; it does not trust the error message. This matters after a timeout, when the
-workflow does not know if the step finished.
+The undo runs in the opposite order, one step per state, so the graph shows what was undone. Each step
+is **one transaction** and looks at the database to see what was done; it does not trust the error
+message. Two rules keep the three steps correct together:
+
+1. The first undo step sets the order to `CANCELLING`. From then on a late payment is refused.
+2. Stock is given back only when there is no payment, or it is refunded.
 
 Limitation: with a real payment provider the refund is an external call and cannot be inside
-our database transaction. Then the transaction would set `REFUND_PENDING`, and a separate step
-would call the provider with the order ID as idempotency key.
+our database transaction. Then `refund-payment` would set `REFUND_PENDING` and call the provider with
+the order ID as idempotency key.
 
 ### 7.5 Duplicate identity is the order ID
 
@@ -655,9 +683,6 @@ would call the provider with the order ID as idempotency key.
 - "Content" is the customer, the items, the payment method and the delivery type. `validate-order`
   makes a hash of them (`contentHash`) and `claim-order` stores it with the order. The file name and
   the layout of the file do not matter.
-- If the first order is still `PROCESSING` after more than 2 hours (the time limit of the workflow),
-  its execution has stopped halfway. The same order again then ends in the Fail state `OrderStuck`,
-  so that somebody sees it and continues the first execution with Redrive.
 - An order ID is used once, whatever the result. After a rejection the customer needs a new ID.
   Only an invalid file does not use up its ID: the corrected file can have the same one (A18).
 - Two uploads at the same moment: DynamoDB lets exactly one conditional put succeed.
@@ -669,8 +694,8 @@ using the S3 key (the same order uploaded under two names would be paid twice).
 
 | Kind | Real meaning | Error class | Workflow reaction |
 |------|--------------|-------------|-------------------|
-| Temporary | Provider timeout, throttling, 5xx. Trying again may work | `PaymentTemporaryError` | Retry 3× with backoff. Still failing → `REJECTED`, `PAYMENT_UNAVAILABLE` |
-| Permanent | Declined: no funds, invalid card. Trying again cannot work | `PaymentPermanentError` | No retry. `REJECTED`, `PAYMENT_DECLINED` |
+| Temporary | Provider timeout, throttling, 5xx. Trying again may work | `PaymentUnavailableError` | Retry 3× with backoff. Still failing → `REJECTED`, `PAYMENT_UNAVAILABLE` |
+| Permanent | Declined: no funds, invalid card. Trying again cannot work | `PaymentDeclinedError` | No retry. `REJECTED`, `PAYMENT_DECLINED` |
 
 Step Functions matches errors by the name Lambda reports, which for Python is the name of the
 exception class. The classes are in `src/lib/errors.py`; `tests/unit/test_errors.py` checks every
@@ -684,9 +709,9 @@ documented extension of the sample order (the spec allows extensions).
 
 | Field | Effect |
 |-------|--------|
-| `"payment": "TEMPORARY_FAILURE"` | `process-payment` raises `PaymentTemporaryError` while the retry count is below 2, then succeeds |
-| `"payment": "TEMPORARY_FAILURE_ALWAYS"` | always raises `PaymentTemporaryError` (retries run out) |
-| `"payment": "PERMANENT_FAILURE"` | raises `PaymentPermanentError` |
+| `"payment": "TEMPORARY_FAILURE"` | `process-payment` raises `PaymentUnavailableError` while the retry count is below 2, then succeeds |
+| `"payment": "TEMPORARY_FAILURE_ALWAYS"` | always raises `PaymentUnavailableError` (retries run out) |
+| `"payment": "PERMANENT_FAILURE"` | raises `PaymentDeclinedError` |
 | `"confirm": "FAILURE"` | `confirm-order` raises an error before its transaction (payment succeeded, later step failed) |
 | `"notification": "FAILURE"` | `send-notification` raises `NotificationError` |
 | `"reserveDelaySeconds": n` | `reserve-inventory` sleeps `n` seconds (max 10) before its transaction, to make the last-unit race repeatable |
@@ -711,12 +736,11 @@ A rejection is stored in the database first; then the workflow ends in a Fail st
 
 Reason: the spec asks to show unsuccessful executions in Step Functions and CloudWatch. A red
 execution in the list is the clearest evidence, and the `ExecutionsFailed` metric counts it.
-The error name keeps the kinds apart: `OrderRejected` is a business rejection; `OrderStuck` means
-that an earlier execution of the same order has stopped (§7.5); any other name is a technical
-failure that stopped this workflow.
+The error name keeps the kinds apart: `OrderRejected` is a business rejection; `OrderFailed` is a
+technical problem that was undone; any other name is a technical failure that stopped this workflow.
 
-Trade-off: in production an alarm on "failed executions" would also fire for blocked customers.
-There, `OrderRejected` would be a Succeed state. This is assumption A16.
+Trade-off: the AWS metric for failed executions also counts blocked customers. So our alarm reads the
+error name in the logs instead (§6.4). This is assumption A16.
 
 ### 7.9 Notifications
 
@@ -738,9 +762,9 @@ together.
 | # | Scenario / ambiguity | Decision | Reason | In the implementation | Limitation |
 |---|----------------------|----------|--------|-----------------------|------------|
 | A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` string, `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
-| A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `reject-order` | A crashed execution can leave stock held (L3) |
+| A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `release-inventory` | A crashed execution can leave stock held (L3) |
 | A3 | Temporary vs permanent payment failure | Temporary = timeout or throttling → retry 3× with backoff. Permanent = declined → no retry. Retries used up → rejected | Retrying a declined card cannot succeed; retrying a timeout often does | `process-payment`, Retry and Catch on `ProcessPayment` | Simulated through the `simulate` field |
-| A4 | Payment succeeds, later step fails | Refund, give stock back, reject: one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order | `reject-order`, Catch on `ConfirmOrder` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
+| A4 | Payment succeeds, later step fails | Refund, then give the stock back, then reject: three steps, each one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order, and each undo step is visible in the graph | `refund-payment`, `release-inventory`, `reject-order` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
 | A5 | How are duplicates identified? | By `orderId`. The first valid order with an ID owns it, even after rejection. The same content again is a duplicate and is ignored. Other content with a used ID is another order: stored as rejected, `ORDER_ID_CONFLICT` | The order ID is the business key. Without the content check, another customer's order would be ignored as a duplicate | `contentHash` from `validate-order`, `claim-order`, `IsDuplicate` | A customer who retries after rejection needs a new ID (not after `INVALID_ORDER`, see A18) |
 | A6 | Notification fails | Order result is unchanged. `notificationStatus = FAILED`, unless it is already `SENT`. No automatic re-send | The purchase is complete without the message | Catch on `SendNotification`, `RecordNotificationFailure` | Someone must re-send by hand. In a rare case the customer gets the message twice (L11) |
 | A7 | Who gets a notification? | Confirmed and rejected orders that were claimed. Not unreadable or invalid files | The customer should hear about a rejection; an invalid file has no trusted customer | `send-notification` | Unknown customers are only logged. No message when `claim-order` itself failed or the order ID was already used |
@@ -755,7 +779,7 @@ together.
 | A16 | End state of a rejected order | Stored as `REJECTED`, then the workflow ends in a Fail state | Rejections are visible as unsuccessful executions | `OrderRejected` | "Failed" includes business rejections |
 | A17 | Unreadable file, or a file that was replaced before it was read | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID. The content of a replaced file is lost (L12) |
 | A18 | Under which key is an invalid order stored? | Always under a `FILE#…` key (as in A17), never under its order ID. The ID is kept in `orderIdInFile` | An invalid file must not damage a real order or use up its ID: the customer can correct the file and send it again with the same ID | `reject-order` | To find the row by order ID, search in `orderIdInFile` |
-| A19 | Technical error in the middle | Compensate and reject with `PROCESSING_ERROR` | The order must not stay `PROCESSING` | Catch `States.ALL` → `RejectOrder` (`RecordInvalidOrder` if `claim-order` failed) | Customer must re-order with a new ID |
+| A19 | Technical error in the middle | Undo and reject with `PROCESSING_ERROR`. After an unknown payment error, first look if the customer was charged (`ConfirmPayment`). The workflow ends in `OrderFailed`, not `OrderRejected` | The order must not stay `PROCESSING`, and a paid order should not be thrown away | Catch `States.ALL` on every step | Customer must re-order with a new ID |
 | A20 | Test hooks in the order file | The optional `simulate` field triggers failures, only when the stack parameter `EnableSimulation` is `true` (default `false`) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Must be off in production |
 | A21 | Currency and time | One currency (USD). All timestamps in UTC | Spec uses `$`; UTC avoids daylight-saving problems | all | No multi-currency |
 
@@ -766,7 +790,7 @@ Spec §6 lists nine example questions. They map to: A1, A2, A3, A4, A5, A6, A8, 
 Answers must talk about **this** system. These are the points to write up.
 
 **Q1. Standard or Express?** Use §7.1: exactly-once for a flow that charges money; full history
-for monitoring; cost about $50/hour at peak against under $1 for Express; duration fits both.
+for monitoring; cost about $53/hour at peak against under $1 for Express; duration fits both.
 Say that the idempotent steps would also allow Express later.
 
 **Q2. Why DynamoDB, and what happens with more concurrent Lambdas?** Use §7.2. Then:
@@ -782,18 +806,18 @@ Say that the idempotent steps would also allow Express later.
 - Sequential, with the reason:
   load → validate (need the content) → claim (do not claim garbage) → checks (do not spend reads
   on a duplicate) → calculate (needs the prices) → reserve (do not hold stock for a blocked
-  customer) → pay (needs the total and the stock) → confirm (needs the payment) → notify (needs
-  the result).
+  customer) → pay (needs the total and the stock) → confirm payment → confirm order (needs the payment)
+  → notify (needs the result).
 - Reservation is not in the Map because it must be all or nothing (§6.1).
 
 **Q4. 100,000 files in one hour.** That is 28 orders per second on average, and more in a burst.
 Bottlenecks in our system, in the order they would appear:
 1. **Step Functions quotas.** Standard has a limit on new executions per second and on state
-   transitions per second. 28 orders × 20 states ≈ 560 transitions per second. In our region
+   transitions per second. 28 orders × 21 states ≈ 590 transitions per second. In our region
    (eu-north-1) the defaults are 800 transitions and 150 new executions per second (5,000 and 300 in
    the three largest regions), and new accounts start lower. So the average load fits, but a burst
    does not. Above the limit, executions slow down. (AWS quota page, December 2026.)
-2. **Lambda concurrency.** About 11 calls per order. The account limit is 1,000 at once by
+2. **Lambda concurrency.** About 12 calls per order. The account limit is 1,000 at once by
    default and can be much lower on a new account. Throttled calls are retried by our Retry
    blocks, which makes orders slower.
 3. **A hot product.** All orders for the campaign product write the same DynamoDB item.
@@ -821,13 +845,13 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
 - Link to the lecture's five solutions: we use a conditional write (optimistic locking without
   a version number) plus a reservation/hold. Row locking would be the RDS way. Queue-based
   processing is the SQS FIFO idea in Q4. Saga is how we undo.
-- Payment succeeded, later step failed: Catch on `ConfirmOrder` → `reject-order` refunds, gives
-  stock back and rejects in one transaction (§7.4). If the failure was only a lost answer and
+- Payment succeeded, later step failed: Catch on `ConfirmOrder` → `refund-payment` →
+  `release-inventory` → `reject-order` (§7.4). If the failure was only a lost answer and
   the order is in fact `CONFIRMED`, it is kept. Notification failure after confirmation does
   not undo anything. Test X3 and X1.
 - Honest limit: if the execution itself dies (L3), a captured payment could stay with an order
   in `PROCESSING` until somebody continues the execution by hand (Redrive). Better: a small scheduled
-  job that finds old `PROCESSING` orders and calls `reject-order`.
+  job that finds old `PROCESSING` orders and runs the undo steps.
 
 ### 9.1 Known limitations (README §10)
 
@@ -835,7 +859,7 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
 |---|------------|
 | L1 | Payment, refund and notification are simulated |
 | L2 | An order ID cannot be reused after a rejection, except when the file was invalid (A18) |
-| L3 | If an execution is aborted, or `RejectOrder` fails 9 times, the order stays `PROCESSING` with stock held (and possibly a captured payment). There is no clean-up job; somebody must continue the execution by hand (Redrive, possible for 14 days) |
+| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING`, possibly with stock held or a payment. There is no clean-up job; somebody must continue the workflow with Redrive (possible for 14 days) |
 | L4 | Many orders for one product at the same moment cause transaction conflicts; after the retries an order can be rejected with `PROCESSING_ERROR` |
 | L5 | Failed notifications are recorded, not re-sent |
 | L6 | The report index has one partition per day; very high load would need several partitions per day |
@@ -866,8 +890,8 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
 | T3 Insufficient stock | `t3_insufficient_stock.json` (50×P300, stock 10) | `REJECTED`, `INSUFFICIENT_STOCK`, detail `[P300]`. No payment. P300 stays 10 |
 | T4 Blocked customer | `t4_blocked_customer.json` (CUST-102) | `REJECTED`, `CUSTOMER_NOT_ELIGIBLE`. No payment, no stock change |
 | T5 Several products | `t5_multi_product.json` (P100, 2×P200, P300, STANDARD) | Map shows 3 iterations. `CONFIRMED`, subtotal 715.00, discount 71.50, delivery 0.00, total 643.50. 3 `OrderItems` rows |
-| T6 Temporary payment failure | `t6_payment_temporary_failure.json` | History: `ProcessPayment` fails twice with `PaymentTemporaryError`, third attempt succeeds. `CONFIRMED`, total 40.00. Exactly one `Payments` row |
-| T7 Permanent payment failure | `t7_payment_permanent_failure.json` | No retry. Catch → `RejectOrder`. `REJECTED`, `PAYMENT_DECLINED`. No `Payments` row. P100 same as before the test (stock was taken and given back) |
+| T6 Temporary payment failure | `t6_payment_temporary_failure.json` | History: `ProcessPayment` fails twice with `PaymentUnavailableError`, third attempt succeeds. `CONFIRMED`, total 40.00. Exactly one `Payments` row |
+| T7 Permanent payment failure | `t7_payment_permanent_failure.json` | No retry. Catch → `ReleaseInventory` → `RejectOrder`. `REJECTED`, `PAYMENT_DECLINED`. No `Payments` row. P100 same as before the test (stock was taken and given back) |
 | T8 Duplicate | `t8_duplicate.json` uploaded, then again as `incoming/t8_copy.json` | First: `CONFIRMED`, 135.00. Second: ends `DuplicateIgnored`. One `Payments` row. P200 reduced once. `duplicateAttempts = 1` |
 | T9 Inventory updated | Read `Products` after T1 and T5 | P100: 100 → 98 → 97. P200: 50 → 49 → 47. P300: 10 → 9 |
 | T10 Price change | `t10_price_change.json` (1×P200, total 120.00). Then set P200 price to 150.00. Then `t10b_after_price_change.json` | First order still shows total 120.00 and `OrderItems.unitPrice` 120.00. Second order is charged 150.00. Earlier report revenue is unchanged |
@@ -881,7 +905,7 @@ Stock at the end of T1–T10 (with T10b): P100 = 96, P200 = 44, P300 = 9.
 |------|-------|-----------------|----------------|
 | X1 Notification failure | `extra_notification_failure.json` | `RecordNotificationFailure` runs. Order `CONFIRMED`, `notificationStatus = FAILED`. One payment | Spec rule B10 has no T number |
 | X2 Last unit, two buyers | `extra_race_a.json` + `extra_race_b.json` uploaded together (both 1×P400, `reserveDelaySeconds: 5`) | One `CONFIRMED`. The other `REJECTED`, `INSUFFICIENT_STOCK`, **no `Payments` row**. P400 = 0, never −1 | Architecture question 5 |
-| X3 Payment ok, confirm fails | `extra_confirm_failure.json` (`simulate.confirm: FAILURE`) | `REJECTED`, `PROCESSING_ERROR`. `Payments.status = REFUNDED`. Stock same as before | Spec §6 question |
+| X3 Payment ok, confirm fails | `extra_confirm_failure.json` (`simulate.confirm: FAILURE`) | Red end `OrderFailed`. `REJECTED`, `PROCESSING_ERROR`. `Payments.status = REFUNDED`. Stock same as before. The alarm `workflow-failed` goes off | Spec §6 question |
 | X4 Unreadable file | `extra_unreadable.json` (broken JSON) | `REJECTED` under a `FILE#…` key, `UNREADABLE_FILE` | Result is always persisted |
 | X5 Retries used up | `extra_payment_always_temporary.json` | 4 attempts, then `REJECTED`, `PAYMENT_UNAVAILABLE`. No payment. Stock given back | Retry has an end |
 | X6 Same order, same moment | `extra_same_order_twice.json` uploaded twice in parallel under two names | One execution confirms, one ends `DuplicateIgnored`. One payment. P100 reduced once | Concurrent duplicates |
@@ -890,6 +914,6 @@ Stock at the end of T1–T10 (with T10b): P100 = 96, P200 = 44, P300 = 9.
 | X9 Empty report | A window with no orders | Report with zeros and the note | A9 |
 | X10 Invariants | `tests/check_invariants.py` after all tests | The five statements of §3.1 hold for every row | One-command proof of consistency |
 
-Local unit tests (pytest, no AWS) only for the pure functions: `validate-order`,
-`calculate-total`, the reason codes of `reject-order`, and the counting part of `build-report`; for
-the error routes of the two workflow files; and for `db/seed.py`. Everything else is tested on AWS.
+Local unit tests (pytest, no AWS) cover every Lambda, the error routes of both workflow files and
+`db/seed.py`. The database in these tests is moto, a simulated DynamoDB. IAM permissions, the event
+rule and the schedule can only be tested on AWS.

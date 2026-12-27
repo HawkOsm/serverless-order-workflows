@@ -12,7 +12,7 @@ right after reading.) Amounts become `"185.00"` text only for people (the report
 |-------|-----|------------|
 | **Customers** | `customerId` | `name`, `eligibilityStatus` (`ACTIVE` / `BLOCKED`) |
 | **Products** | `productId` | `name`, `unitPrice`, `availableQuantity` |
-| **Orders** | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate` |
+| **Orders** | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `CANCELLING` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate` |
 | **OrderItems** | `orderId` + `productId` | `name`, `quantity`, `unitPrice` (price at purchase), `lineTotal` |
 | **Payments** | `orderId` | `paymentId`, `amount`, `method`, `status` (`CAPTURED` / `REFUNDED`), `executionId`, `createdAt`, `refundedAt` |
 
@@ -26,10 +26,12 @@ Notes:
 - A rejected order has `totalAmount = 0`: nothing was kept from the customer.
 - `OrderItems` rows exist only for confirmed orders. They are written in the same transaction
   that confirms the order, so an order is never confirmed without its items.
-- `reservedItems` is stored on the order so that `reject-order` knows what to give back from the
+- `reservedItems` is stored on the order so that `release-inventory` knows what to give back from the
   database, without trusting the workflow input.
-- `stockReserved` means that stock was taken for this order. It stays `true` on a rejected order:
-  the write that set `REJECTED` also gave the stock back.
+- `stockReserved` means that the order holds stock. `release-inventory` sets it back to `false` in the
+  same transaction that gives the stock back.
+- `CANCELLING` means that the undo has started. From then on no payment and no stock is taken for the
+  order. The first undo step also stores the reason.
 - `contentHash` is a hash of the customer, the items, the payment method and the delivery type. When
   an order ID is taken, `claim-order` compares it: the same hash is the same order again, another
   hash is another order with a used ID.
@@ -59,8 +61,11 @@ hour a sharded key (`processedDate#0..9`) would spread the writes.
 | `check-product` | `GetItem Products`, strongly consistent | – |
 | `reserve-inventory` | Transaction: `Update Products` per item (`availableQuantity − q`); `Update Orders` (`stockReserved=true`, `reservedItems`) | product: `availableQuantity >= :q`; order: `status=PROCESSING AND executionId=:me AND stockReserved=false` |
 | `process-payment` | `GetItem Payments`; transaction: `Put Payments`, `ConditionCheck Orders` | payment: `attribute_not_exists(orderId)`; order: `status=PROCESSING AND executionId=:me` |
+| `confirm-payment` | `GetItem Payments` | – |
 | `confirm-order` | Transaction: `Put OrderItems` per item; `Update Orders` (`CONFIRMED`, amounts, `processedAt`); `ConditionCheck Payments` | order: `status=PROCESSING AND executionId=:me AND stockReserved=true`; payment: `status=CAPTURED AND amount=:total` |
-| `reject-order` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`REJECTED`); `Update Products` per reserved item (`+ q`); `Update Payments` (`REFUNDED`) or `ConditionCheck` that no payment exists | order: `status=PROCESSING AND executionId=:me AND stockReserved=<value read>`; payment: `status=CAPTURED`, or `attribute_not_exists(orderId)` |
+| `refund-payment` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`CANCELLING`, reason); `Update Payments` (`REFUNDED`), or `ConditionCheck` that there is nothing to refund | order: status, `executionId` and `stockReserved` as just read; payment: `status=CAPTURED`, or not there or `REFUNDED` |
+| `release-inventory` | `GetItem Orders`, `GetItem Payments`; transaction: `Update Orders` (`CANCELLING`, `stockReserved=false`); `Update Products` per held item (`+ q`); `ConditionCheck Payments` | order: as above; payment: not there or `REFUNDED` |
+| `reject-order` | `GetItem Orders`; `UpdateItem Orders` (`REJECTED`, reason) | status and `executionId` as just read, `stockReserved=false` |
 | `reject-order`, order not claimed by this execution | `PutItem Orders` (`status=REJECTED`), under the order ID or a `FILE#…` key | `attribute_not_exists(orderId)` |
 | `send-notification` | `GetItem Orders`; `UpdateItem Orders` (`notificationStatus=SENT`) | `executionId=:me` |
 | `RecordNotificationFailure` (Step Functions, no Lambda) | `UpdateItem Orders` (`notificationStatus=FAILED`) | `executionId=:me`, and `notificationStatus` is not `SENT` |
@@ -70,8 +75,8 @@ All reads of `Orders` and `Payments` in the order flow are strongly consistent t
 whether something is undone.
 
 **The rule behind all of them:** every write that changes stock, money or the status of an order is
-conditional on the `Orders` row (`status = PROCESSING` and the owning `executionId`). A late or
-repeated write fails its condition and changes nothing.
+conditional on the `Orders` row: its status and the owning `executionId`. A late or repeated write
+fails its condition and changes nothing.
 
 A DynamoDB transaction holds at most 100 items and cannot touch one item twice. The largest
 transaction here has `n + 2` items for `n` products. Validation allows at most 20 products and

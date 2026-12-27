@@ -4,12 +4,14 @@ SE 4458 Software Architecture & Design of Modern Large Scale Systems, Assignment
 
 - Demo video: TODO (unlisted YouTube link)
 - Design notes and requirements checklist: [docs/design.md](docs/design.md)
+- The steps, the undo and every error route, as a drawing: [docs/step_pipeline.md](docs/step_pipeline.md)
+- Deployment, click by click: [docs/aws-guide.md](docs/aws-guide.md)
 
 ## Where to find each required item
 
 | Required (spec §9.1) | Location |
 |----------------------|----------|
-| Lambda source code | `src/handlers/<function>.py` (12 functions, Python), shared code in `src/lib/` |
+| Lambda source code | `src/handlers/<function>.py` (15 functions, Python), shared code in `src/lib/` |
 | Step Functions definitions (ASL JSON) | `statemachines/order.asl.json`, `statemachines/report.asl.json` |
 | EventBridge event rule | `template.yaml` → `OrderProcessingStateMachine` → `Events.OrderUploaded` |
 | EventBridge Scheduler configuration | `template.yaml` → `ReportStateMachine` → `Events.ReportSchedule` |
@@ -18,13 +20,20 @@ SE 4458 Software Architecture & Design of Modern Large Scale Systems, Assignment
 | Sample order files and test data | `samples/` |
 | Architecture diagram | `docs/architecture.png` |
 | Test scenarios and results | `tests/test-results.md` |
-| Monitoring (dashboard, alarms) | `template.yaml` → `OrdersDashboard`, `RejectionSpikeAlarm`, `LostOrderEventsAlarm` |
+| Monitoring (dashboard, alarms) | `template.yaml` → `OrdersDashboard`, `RejectionSpikeAlarm`, `FailedWorkflowAlarm`, `LostOrderEventsAlarm` |
 
 ## 1. Application overview
 
-TODO: 1 paragraph. Orders arrive as JSON files in S3; EventBridge starts a Step Functions
-workflow that validates, checks, reserves stock, charges, confirms and notifies; a scheduled
-workflow writes a summary report to S3.
+This system processes the orders of an online shop without any server. An order is a JSON file. When
+the file is uploaded to Amazon S3, a workflow in AWS Step Functions starts on its own. It checks the
+order, the customer and the products, calculates the price, holds the stock, takes the payment,
+confirms the order and tells the customer. If a step fails, the steps before it are undone, and the
+order is stored as rejected with a reason.
+
+A second workflow runs on a schedule. It counts the orders of the last period and saves a summary
+report in S3.
+
+Payment, refund and customer message are simulated. Everything else uses real AWS services.
 
 ## 2. System architecture
 
@@ -34,9 +43,18 @@ All Lambdas are written in Python and run on `python3.14` (arm64). They are depl
 package (`src/`), each as its own function with its own IAM role. Money is stored and passed as
 whole cents (2500 = 25.00 USD), because floating-point numbers cannot hold every cent exactly.
 
-TODO: describe each component (S3 orders bucket, EventBridge rule + dead-letter queue,
-order workflow, 12 Lambdas, DynamoDB tables, EventBridge Scheduler, report workflow, S3 reports
-bucket, CloudWatch / X-Ray). Source: docs/design.md §4.
+| Component | What it does here |
+|-----------|-------------------|
+| S3 orders bucket | Receives the order files under `incoming/` |
+| EventBridge rule | Starts the order workflow, only for `incoming/*.json` in this bucket |
+| SQS dead-letter queue | Keeps upload events that could not be delivered, so no order is lost silently |
+| Order workflow (Step Functions) | Decides the order of the steps, the retries and the way back after an error |
+| 14 order Lambdas | One business step each. They never call each other; only the workflow calls them |
+| DynamoDB | Five tables: `Customers`, `Products`, `Orders`, `OrderItems`, `Payments` |
+| EventBridge Scheduler | Starts the report workflow at fixed times |
+| Report workflow + 1 Lambda | Builds the summary and saves it |
+| S3 reports bucket | Keeps the reports. It is a separate bucket and sends no events, so a report can never start an order workflow |
+| CloudWatch and X-Ray | Logs, metrics, dashboard, alarms and traces (section 7) |
 
 | Lambda | Responsibility |
 |--------|----------------|
@@ -48,8 +66,11 @@ bucket, CloudWatch / X-Ray). Source: docs/design.md §4.
 | calculate-total | Subtotal, discount, delivery charge, total |
 | reserve-inventory | Take stock for all items, all or nothing, before payment |
 | process-payment | Simulated, idempotent payment |
-| confirm-order | Write order items and set CONFIRMED, checked against the payment |
-| reject-order | Compensation: give stock back, refund, set REJECTED |
+| confirm-payment | Check the stored payment: is it there, with the right amount? |
+| confirm-order | Write order items and set CONFIRMED, only if the payment is there |
+| refund-payment | Undo 1: refund the payment, if there is one |
+| release-inventory | Undo 2: give held stock back |
+| reject-order | Undo 3: set REJECTED and store the reason; also stores unreadable and invalid files |
 | send-notification | Simulated customer notification |
 | build-report | Summary for the reporting window |
 
@@ -57,15 +78,81 @@ bucket, CloudWatch / X-Ray). Source: docs/design.md §4.
 
 ### 3.1 Order processing (`statemachines/order.asl.json`)
 
-TODO: exported graph image + state-by-state description (docs/design.md §6.1).
+| Step | State type | What happens |
+|------|------------|--------------|
+| `CaptureSource` | Pass | Keeps the file name and version from the S3 event |
+| `LoadOrder` | Task | Reads the file |
+| `ValidateOrder`, `IsOrderValid` | Task, **Choice** | Checks the fields. An invalid order is stored as rejected and the workflow ends |
+| `ClaimOrder`, `IsDuplicate` | Task, **Choice** | Saves the order ID as `PROCESSING`. If the same order was sent before, the workflow ends in `DuplicateIgnored` |
+| `RunChecks` | **Parallel** | Checks the customer and the products at the same time |
+| `CheckEachItem` | **Map** | Inside `RunChecks`: runs `CheckProduct` once for each product, at most 5 at a time |
+| `ChecksPassed` | **Choice** | Rejects the order if the customer is blocked or a product is not available |
+| `CalculateTotal` | Task | Subtotal, discount, delivery charge, total |
+| `ReserveInventory` | Task | Holds the stock for all products, or for none |
+| `ProcessPayment` | Task | Takes the payment. **Retry**: 3 times if the payment service is busy, never if the card is declined |
+| `ConfirmPayment` | Task | Reads the stored payment and checks the amount |
+| `ConfirmOrder` | Task | Saves the order items and sets the order to `CONFIRMED` |
+| `SendNotification` | Task | Tells the customer the result, also after a rejection |
+| `RouteOutcome` | **Choice** | Chooses the end state |
+
+**When a step fails.** Every step has a **Catch**. The error enters the undo steps at the point it needs
+and goes down from there:
+
+1. `RefundPayment`: gives the money back, if a payment was taken.
+2. `ReleaseInventory`: gives the held stock back.
+3. `RejectOrder`: sets the order to `REJECTED` and saves the reason.
+
+For example, a declined card starts at step 2, and an error in `ConfirmOrder` starts at step 1. After an
+unknown payment error the workflow goes to `ConfirmPayment` first, to find out if the customer was
+charged. [docs/step_pipeline.md](docs/step_pipeline.md) has the full drawing and a table of every error.
+
+**How the workflow ends**
+
+| End state | Colour | Meaning |
+|-----------|--------|---------|
+| `OrderConfirmed` | green | Paid and stored |
+| `DuplicateIgnored` | green | The same order came again. Nothing was charged or changed |
+| `OrderRejected` | red | Rejected for a business reason, for example a blocked customer |
+| `OrderFailed` | red | Rejected because of a technical error. Everything was undone |
 
 ### 3.2 Scheduled report (`statemachines/report.asl.json`)
 
-TODO: graph image + description (docs/design.md §6.2).
+| Step | State type | What happens |
+|------|------------|--------------|
+| `WaitForLateWrites` | Wait | Waits 60 seconds, so that the last orders of the period are in the index |
+| `BuildReport` | Task | Counts the orders of the period and adds up the revenue |
+| `HasOrders` | Choice | If there were no orders, `NoOrdersInPeriod` adds a note |
+| `StoreReport` | Task | Saves the report in S3, directly from Step Functions, without a Lambda |
+
+The period ends at the **planned** start time of the schedule, not at "now". So a late start does not
+move the period, and every order is in exactly one report.
+
+A report contains `totalOrders`, `successfulOrders`, `rejectedOrders`, `totalRevenue` (in cents) and
+`generatedAt`. It also lists the rejected orders by reason and counts the technical failures.
 
 ## 4. Database design and selection
 
-See [db/data-model.md](db/data-model.md). TODO: summary and why DynamoDB (docs/design.md §7.2).
+| Table | Key | Content |
+|-------|-----|---------|
+| `Customers` | `customerId` | Name, `ACTIVE` or `BLOCKED` |
+| `Products` | `productId` | Name, price, available quantity |
+| `Orders` | `orderId` | Status, amounts, reason of a rejection, notification status |
+| `OrderItems` | `orderId` + `productId` | Quantity and the price at the time of purchase |
+| `Payments` | `orderId` | Amount, `CAPTURED` or `REFUNDED`. One order can have only one payment |
+
+The report reads an index on `Orders` (`byProcessedDate`) and never the whole table. All attributes,
+conditions and access patterns are in [db/data-model.md](db/data-model.md).
+
+**Why DynamoDB and not RDS**
+
+- We almost always read and write by a known key: this order, this product, this customer.
+- Many Lambdas can use it at the same time, because there are no connections to manage.
+- A write can have a condition, for example "only if enough stock is left". One transaction can change
+  several tables: all of it happens, or nothing.
+- There is no network to set up and no database password to protect.
+
+**What we give up:** SQL. The report would be one simple query in RDS. Here it needs an index and some
+code that adds the numbers up.
 
 ## 5. Business assumptions and design decisions
 
@@ -74,9 +161,9 @@ Each row: scenario or ambiguity → decision → reason → where in the code �
 | # | Scenario / ambiguity | Decision | Reason | In the implementation | Limitation |
 |---|----------------------|----------|--------|-----------------------|------------|
 | A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` string, `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
-| A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `reject-order` | A crashed execution can leave stock held (L3) |
+| A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `release-inventory` | A crashed execution can leave stock held (L3) |
 | A3 | Temporary vs permanent payment failure | Temporary = timeout or throttling → retry 3× with backoff. Permanent = declined → no retry. Retries used up → rejected | Retrying a declined card cannot succeed; retrying a timeout often does | `process-payment`, Retry and Catch on `ProcessPayment` | Simulated through the `simulate` field |
-| A4 | Payment succeeds, later step fails | Refund, give stock back, reject: one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order | `reject-order`, Catch on `ConfirmOrder` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
+| A4 | Payment succeeds, later step fails | Refund, then give the stock back, then reject: three steps, each one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order, and each undo step is visible in the graph | `refund-payment`, `release-inventory`, `reject-order` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
 | A5 | How are duplicates identified? | By `orderId`. The first valid order with an ID owns it, even after rejection. The same content again is a duplicate and is ignored. Other content with a used ID is another order: stored as rejected, `ORDER_ID_CONFLICT` | The order ID is the business key. Without the content check, another customer's order would be ignored as a duplicate | `contentHash` from `validate-order`, `claim-order`, `IsDuplicate` | A customer who retries after rejection needs a new ID (not after `INVALID_ORDER`, see A18) |
 | A6 | Notification fails | Order result is unchanged. `notificationStatus = FAILED`, unless it is already `SENT`. No automatic re-send | The purchase is complete without the message | Catch on `SendNotification`, `RecordNotificationFailure` | Someone must re-send by hand. In a rare case the customer gets the message twice (L11) |
 | A7 | Who gets a notification? | Confirmed and rejected orders that were claimed. Not unreadable or invalid files | The customer should hear about a rejection; an invalid file has no trusted customer | `send-notification` | Unknown customers are only logged. No message when `claim-order` itself failed or the order ID was already used |
@@ -91,51 +178,44 @@ Each row: scenario or ambiguity → decision → reason → where in the code �
 | A16 | End state of a rejected order | Stored as `REJECTED`, then the workflow ends in a Fail state | Rejections are visible as unsuccessful executions | `OrderRejected` | "Failed" includes business rejections |
 | A17 | Unreadable file, or a file that was replaced before it was read | Stored as rejected under `FILE#<s3 key>#<sequencer>`, reason `UNREADABLE_FILE`. S3 gives every upload its own `sequencer`, so one upload is one row, even if its event arrives twice | Every result must be in the database, even without an order ID | `load-order`, `reject-order` | The row has no real order ID. The content of a replaced file is lost (L12) |
 | A18 | Under which key is an invalid order stored? | Always under a `FILE#…` key (as in A17), never under its order ID. The ID is kept in `orderIdInFile` | An invalid file must not damage a real order or use up its ID: the customer can correct the file and send it again with the same ID | `reject-order` | To find the row by order ID, search in `orderIdInFile` |
-| A19 | Technical error in the middle | Compensate and reject with `PROCESSING_ERROR` | The order must not stay `PROCESSING` | Catch `States.ALL` → `RejectOrder` (`RecordInvalidOrder` if `claim-order` failed) | Customer must re-order with a new ID |
+| A19 | Technical error in the middle | Undo and reject with `PROCESSING_ERROR`. After an unknown payment error, first look if the customer was charged (`ConfirmPayment`). The workflow ends in `OrderFailed`, not `OrderRejected` | The order must not stay `PROCESSING`, and a paid order should not be thrown away | Catch `States.ALL` on every step | Customer must re-order with a new ID |
 | A20 | Test hooks in the order file | The optional `simulate` field triggers failures, only when the stack parameter `EnableSimulation` is `true` (default `false`) | Tests must be repeatable | `process-payment`, `confirm-order`, `send-notification`, `reserve-inventory` | Must be off in production |
 | A21 | Currency and time | One currency (USD). All timestamps in UTC | Spec uses `$`; UTC avoids daylight-saving problems | all | No multi-currency |
 
 ## 6. Deployment and configuration
 
-TODO: prerequisites (AWS CLI logged in, SAM CLI, Python 3.14: `sam build` needs the same version
-as the Lambdas), then:
+Needed: an AWS account. Nothing has to be installed, because the commands run in AWS CloudShell, a
+terminal inside the AWS console. [docs/aws-guide.md](docs/aws-guide.md) shows every click. In short:
+
+```bash
+BUCKET=se4458-deploy-$(aws sts get-caller-identity --query Account --output text)
+aws s3 mb s3://$BUCKET
+aws cloudformation package --template-file template.yaml --s3-bucket $BUCKET --output-template-file packaged.yaml
+aws cloudformation deploy --template-file packaged.yaml --stack-name se4458-demo \
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --parameter-overrides EnableSimulation=true
+python3 db/seed.py --stage demo --region eu-north-1 --reset
+aws s3 cp samples/t1_valid.json s3://<OrdersBucketName>/incoming/t1_valid.json
+```
+
+Local tests (no AWS account needed):
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 python -m pytest
-sam build
-sam deploy --guided
-python db/seed.py --stage demo --reset
-aws s3 cp samples/t1_valid.json s3://<OrdersBucketName>/incoming/t1_valid.json
 ```
 
-All commands use the login and the region of your AWS profile. For a named profile, run
-`export AWS_PROFILE=<profile>` first.
+Stack parameters:
 
-`sam deploy --guided` asks for these stack parameters:
-
-- `EnableSimulation`: answer `true` for the test run. Otherwise the order files that simulate a
-  failure or a delay (T6, T7, X1, X2, X3, X5) are processed as normal orders. The default is `false`, as in
+- `EnableSimulation`: `true` for the test run. Otherwise the order files that simulate a failure or a
+  delay (T6, T7, X1, X2, X3, X5) are processed as normal orders. The default is `false`, as in
   production.
 - `ReportScheduleExpression` and `ReportPeriodMinutes`: always change them together. Demo:
   `rate(5 minutes)` and `5`. Production: `cron(0 23 * * ? *)` and `1440`.
-- `ReportScheduleState`: `DISABLED` stops the reports.
+- `ReportScheduleState`: `DISABLED` stops the reports. Set it after the demo.
 
-Clean-up after the demo. First stop the schedule:
-
-```bash
-sam deploy --parameter-overrides ReportScheduleState=DISABLED
-```
-
-Wait two minutes so that a running report can finish. Then empty both buckets, because AWS does not
-delete a bucket that still has files, and delete the stack:
-
-```bash
-aws s3 rm s3://<OrdersBucketName> --recursive
-aws s3 rm s3://<ReportsBucketName> --recursive
-sam delete
-```
+To delete everything, first empty the buckets, because AWS does not delete a bucket that still has
+files. Then delete the stack.
 
 No credentials are stored in this repository; every Lambda uses its own IAM execution role with
 access only to the tables and buckets it needs.
@@ -147,10 +227,11 @@ access only to the tables and buckets it needs.
   orders, revenue, Lambda errors, report runs.
 - Business metrics written by the Lambdas (Embedded Metric Format): `OrdersConfirmed`,
   `OrdersRejected` (also per `Reason`), `Revenue`, `DuplicateOrders`.
-- Alarms: more than 20 rejections in 5 minutes; any event in the dead-letter queue.
+- Alarms: more than 20 rejections in 5 minutes; any workflow that failed for a technical reason (normal
+  rejections do not count); any event in the dead-letter queue.
 - X-Ray traces for both workflows and all Lambdas.
 - Everything about one order: in CloudWatch Logs Insights, select the log groups
-  `/se4458/demo/lambdas` (all 12 Lambdas) and `/aws/vendedlogs/states/se4458-demo-order-processing`
+  `/se4458/demo/lambdas` (all 15 Lambdas) and `/aws/vendedlogs/states/se4458-demo-order-processing`
   (the workflow), then run:
 
   ```
@@ -165,21 +246,143 @@ See [tests/test-results.md](tests/test-results.md).
 
 ## 9. Architecture and scalability questions
 
-TODO: answer each from this implementation (notes in docs/design.md §9).
+### 9.1 Workflow selection: why Standard and not Express?
 
-1. **Workflow selection (Standard vs Express).** Address the lecture's argument directly
-   (week 6, slides 20–21: Express for thousands of short file validations, priced per
-   execution instead of per transition). Count our transitions per order and price both.
-2. **Database selection (RDS vs DynamoDB), concurrent Lambdas.**
-3. **Parallel processing: what runs in parallel, what is sequential and why.**
-4. **100,000 order files in one hour: bottlenecks, and how SQS would help.** Use the lecture's
-   upload pipeline (week 6, slide 22): presigned upload URL → raw storage → queue / event bus →
-   workflow engine, with the queue levelling the load.
-5. **Data consistency: last unit bought twice; payment succeeds but a later step fails.**
+We use **Standard** for both workflows.
+
+| | Standard | Express | Our system |
+|---|----------|---------|------------|
+| **Reliability** | A step runs again only through our own Retry rules | The whole workflow can run twice | We take payments, so we want no hidden second run |
+| **Duration** | Up to 1 year | Up to 5 minutes | A normal order is short. With every retry and time limit used, it can take about 88 minutes |
+| **History** | Every step is kept for 90 days in the console | Only in the logs | We must see which step failed |
+| **Volume** | Limited number of starts and steps per second | Much higher limits | Enough for normal days; section 9.4 looks at a peak |
+| **Cost** | Per state transition | Per run and duration | 21 transitions per order |
+
+Express is a good choice for thousands of short, simple jobs, such as checking a file. For example,
+10,000 files with 3 states are 30,000 transitions, about $0.75 in Standard. Our order is different: it is
+longer, it takes money and it can be undone.
+
+**What this costs us:** 100,000 orders use 2,100,000 transitions, about **$53**. With Express it would be
+about **$0.60** (section 11). We accept this: it is $0.0005 per order.
+
+**Could Express work?** Yes. Every step can already run twice without damage. A mixed design would be
+the best way to save money: the checks and the price calculation in an Express workflow, the payment
+part in Standard. This is not implemented.
+
+### 9.2 Database selection: DynamoDB and many Lambdas at once
+
+Section 4 explains why we chose DynamoDB. When more Lambdas run at the same time:
+
+- **Connections:** each Lambda sends normal HTTPS requests. With RDS, each running Lambda would hold a
+  database connection, and the connections could run out. RDS would need RDS Proxy in between.
+- **Capacity:** the tables are on-demand and grow with the load. If DynamoDB is too busy for a moment,
+  the request is repeated: first by the AWS library, then by the Retry rules of the workflow.
+- **Correct data:** this does not depend on the load. Every write that changes stock, money or the
+  status of an order has a condition, so a late or repeated write changes nothing.
+- **Weak point:** one very popular product is one row. If many orders change this row at the same
+  moment, some transactions conflict and must try again.
+
+### 9.3 Parallel processing: what runs in parallel, what does not?
+
+**In parallel**
+
+- The customer check and the product checks (`RunChecks`). They read different tables, and neither needs
+  the result of the other.
+- The products of one order (`CheckEachItem`, 5 at a time). Each check reads only its own product.
+- Different orders. Each file has its own workflow run.
+
+**One after another**
+
+| Step | Must wait for | Because |
+|------|---------------|---------|
+| `ValidateOrder` | `LoadOrder` | It needs the content of the file |
+| `ClaimOrder` | `ValidateOrder` | An invalid file must not use up an order ID |
+| `RunChecks` | `ClaimOrder` | A duplicate should stop before any more work is done |
+| `CalculateTotal` | `RunChecks` | It needs the prices |
+| `ReserveInventory` | `RunChecks` | No stock should be held for a blocked customer |
+| `ProcessPayment` | `CalculateTotal`, `ReserveInventory` | It needs the total, and nobody should pay for a product that is gone |
+| `ConfirmOrder` | `ConfirmPayment` | Only a paid order can be confirmed |
+| `SendNotification` | `ConfirmOrder` or `RejectOrder` | It needs the result |
+
+The stock is **not** taken inside the Map. The Map could take product 1 and then fail on product 2. One
+transaction takes all products or none.
+
+### 9.4 Scalability: 100,000 order files in one hour
+
+This is about 28 orders per second on average: about 590 state transitions and 330 Lambda calls per
+second. We did no load test; these numbers are calculated.
+
+**The average would fit, a burst would not.** The default limits in our region (eu-north-1, December
+2026) are 150 new workflow runs and 800 transitions per second. A new AWS account can have lower limits.
+If all files arrived within a few minutes, these would be the bottlenecks:
+
+1. **Step Functions.** Above the limit, workflows start later and run more slowly. EventBridge tries to
+   start them again for up to 24 hours. After that, the event goes to the dead-letter queue.
+2. **Lambda.** An account can run 1,000 Lambdas at once by default, and all functions share this number.
+   A call above the limit is refused, and our Retry rules repeat it.
+3. **One popular product.** All its orders change the same row in `Products`. After too many conflicts an
+   order is rejected with `PROCESSING_ERROR`.
+4. **The payment provider.** Ours is simulated. A real one has its own limit.
+5. **The report index.** All orders of one day have the same partition key.
+
+**How Amazon SQS would help** (not implemented; we use SQS only for the dead-letter queue):
+
+```
+S3 -> EventBridge -> SQS queue -> small Lambda that starts workflows at a limited rate -> Step Functions
+```
+
+- The queue takes the whole burst at once. The workflow, the database and the payment provider then get
+  a steady number of orders that we choose.
+- Orders wait in the queue and are not lost. A message that fails several times goes to a dead-letter
+  queue, where we can look at it.
+- The length of the queue shows how far behind we are, and an alarm can watch it.
+- **The price:** in a peak, an order may wait some minutes. SQS can also deliver a message twice, but
+  `ClaimOrder` already ignores the same order the second time.
+
+With a real shop, customers would not write to the bucket directly. The shop would give each upload a
+short-lived, signed S3 link.
+
+### 9.5 Data consistency and reliability
+
+**Two customers want the last unit.** Both orders can pass the first check, because both see one unit.
+Then `ReserveInventory` decides: it takes one unit **only if** at least one is left. DynamoDB does the two
+writes one after the other. The first order gets the unit. The second one fails the condition and is
+rejected with `INSUFFICIENT_STOCK`, **before** its payment. The stock can never go below zero (test X2).
+
+In RDS we would lock the row instead. A FIFO queue would also work, because it handles the orders one by
+one, but it is slower.
+
+**The payment works, but a later step fails.** The workflow undoes its steps, the last one first (saga
+pattern): `RefundPayment`, `ReleaseInventory`, `RejectOrder`. The customer gets the money back, the stock
+is available again, and the order is stored as rejected (test X3). Two special cases:
+
+- **Only the answer was lost.** Before anything is undone, the undo step reads the order again. If it is
+  already `CONFIRMED`, it stays confirmed.
+- **Only the notification failed.** The order stays confirmed and nothing is refunded (test X1).
+
+**No double payment.** `Payments` has one row per order ID. If `ProcessPayment` runs again, it finds the
+payment that is already there and returns it.
+
+**What is not solved:** if the workflow itself is stopped, for example by hand, nobody runs the undo
+steps. The order stays `PROCESSING` or `CANCELLING` until a person continues the workflow (Redrive). A
+better solution is a small scheduled job that finds old open orders and undoes them.
 
 ## 10. Known limitations
 
-TODO: copy from docs/design.md §9.1.
+| # | Limitation |
+|---|------------|
+| L1 | Payment, refund and customer message are simulated |
+| L2 | An order ID cannot be used again after a rejection, except when the file was invalid (A18) |
+| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING`. It may still hold stock or a payment. There is no clean-up job; a person must continue the workflow with Redrive (possible for 14 days) |
+| L4 | Many orders for one product at the same moment can conflict. After the retries, an order can be rejected with `PROCESSING_ERROR` |
+| L5 | A failed notification is recorded but not sent again |
+| L6 | The report index has one partition per day. A very high load would need several |
+| L7 | The price is fixed at the product check, shortly before the payment |
+| L8 | There is no SQS queue in front of the workflow. A large burst can reach the AWS limits (section 9.4) |
+| L9 | Normal rejections are also red in Step Functions (A16). Our alarm for failed workflows ignores them |
+| L10 | There was no load test |
+| L11 | If `send-notification` stops after sending and before saving `SENT`, the customer gets the message twice |
+| L12 | Every order needs its own file name. A second file with the same name, uploaded within seconds, can replace the first one before it is read. The first is then stored as rejected, but its content is lost |
 
 ## 11. Cost analysis
 
@@ -196,27 +399,27 @@ TODO after the demo: compare with the real cost in AWS Billing.
 
 | Service | One order uses | Price | 100,000 orders |
 |---------|----------------|-------|----------------|
-| Step Functions (Standard) | 20 state transitions | $0.025 per 1,000 | $50.00 |
+| Step Functions (Standard) | 21 state transitions | $0.025 per 1,000 | $52.50 |
 | CloudWatch Logs | about 100 KB | $0.54 per GB | $5.40 |
-| DynamoDB (on-demand) | 21 write units, 5 read units | $0.67 and $0.1345 per million | $1.47 |
-| Lambda (arm64) | 11 calls | $0.20 per million calls + $0.0000133 per GB-second | $0.59 |
+| DynamoDB (on-demand) | 21 write units, 6 read units | $0.67 and $0.1345 per million | $1.49 |
+| Lambda (arm64) | 12 calls | $0.20 per million calls + $0.0000133 per GB-second | $0.64 |
 | S3 | 1 upload, 1 read | $0.005 per 1,000 and $0.0004 per 1,000 | $0.54 |
 | EventBridge | 1 event | $1.00 per million | $0.10 |
-| **Total** | | | **about $58** |
+| **Total** | | | **about $61** |
 
-- One order costs about **$0.0006**. A peak hour of 100,000 orders costs about **$58**.
-- A normal month with 5,000 orders a day (150,000 orders) costs about **$87**.
+- One order costs about **$0.0006**. A peak hour of 100,000 orders costs about **$61**.
+- A normal month with 5,000 orders a day (150,000 orders) costs about **$91**.
 - Free tiers are not subtracted here. Each retry adds one transition, and each extra product adds one
   transition, one Lambda call and a few database units.
-- Orders that stop early are cheaper: a duplicate uses 8 transitions and an invalid order 7.
+- Orders that stop early are cheaper: a duplicate and an invalid order use 8 transitions.
 
 ### 11.2 Cost of the demo
 
 | Part | State transitions |
 |------|-------------------|
-| 50 test orders (all tests, run twice) | 1,000 |
+| 50 test orders (all tests, run twice) | 1,050 |
 | Reports every 5 minutes for one day (288 × 7) | 2,016 |
-| **Total** | **about 3,000** |
+| **Total** | **about 3,100** |
 
 The first 4,000 transitions of a month are free, so the demo should cost **about $0**. Without the
 free tier, these transitions would cost $0.08. The other services add only a few cents.
@@ -227,9 +430,9 @@ used the whole free amount, and a full month costs about $1.40. So it is switche
 
 ### 11.3 What the cost means for the design
 
-- **Standard or Express.** Step Functions is 86% of the cost. Express would cost about $0.60 instead of
-  $50 per 100,000 orders. We pay more for a full history of every step and for steps that are not
-  repeated unless we ask for it, because this workflow takes payments (section 9, question 1).
+- **Standard or Express.** Step Functions is 87% of the cost. Express would cost about $0.60 instead of
+  $53 per 100,000 orders. We pay more for a full history of every step and for steps that are not
+  repeated unless we ask for it, because this workflow takes payments (section 9.1).
 - **DynamoDB or RDS.** On-demand tables cost nothing per hour. An RDS instance is paid for every hour
   it runs, also without orders.
 - **How to save more** (not implemented): move the checks and the price calculation, which only read,

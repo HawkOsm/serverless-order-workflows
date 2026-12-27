@@ -8,6 +8,8 @@ samconfig.toml
 
 # build output
 .aws-sam/
+packaged.yaml
+assignment3.zip
 __pycache__/
 *.pyc
 .venv/

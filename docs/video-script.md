@@ -7,8 +7,8 @@ Crop or hide the account menu (it shows the account ID).
 
 | Time | Show | Required point |
 |------|------|----------------|
-| 0:00 | Architecture diagram; main decisions: Standard workflow, DynamoDB conditional writes, reserve stock before payment, saga compensation in `reject-order` | Architecture, decisions |
-| 0:45 | Lambda console: the 12 functions | Deployed Lambdas |
+| 0:00 | Architecture diagram; main decisions: Standard workflow, DynamoDB conditional writes, reserve stock before payment, saga: refund → release stock → reject | Architecture, decisions |
+| 0:45 | Lambda console: the 15 functions | Deployed Lambdas |
 | 1:15 | DynamoDB: 5 tables; Products and Customers seed rows | Database structure and data |
 | 1:45 | Both state machines' graphs | Both workflows |
 | 2:15 | Upload `t1_valid.json` → execution appears on its own → green graph | S3 → EventBridge → workflow |
@@ -16,7 +16,7 @@ Crop or hide the account menu (it shows the account ID).
 | 3:30 | Orders + OrderItems rows; Products stock decreased | DB updates after success |
 | 4:00 | `t4_blocked_customer` and `t3` → red `OrderRejected`, reason in DB | Unsuccessful processing |
 | 4:30 | `t6` → ProcessPayment retry events in the history | Retry |
-| 5:00 | `t7` → Catch → `RejectOrder`; `extra_confirm_failure` → payment `REFUNDED`, stock back | Error handling, compensation |
+| 5:00 | `t7` → Catch → `ReleaseInventory` → `RejectOrder`; `extra_confirm_failure` → `RefundPayment` first: payment `REFUNDED`, stock back | Error handling, compensation |
 | 5:40 | `extra_notification_failure` → order still `CONFIRMED`, `notificationStatus = FAILED` | Notification failure |
 | 6:00 | Upload `t8` twice → second `DuplicateIgnored`, one Payments row | Duplicate handling |
 | 6:30 | Race (X2): one confirmed, one rejected **before** payment, P400 = 0 | Concurrency |

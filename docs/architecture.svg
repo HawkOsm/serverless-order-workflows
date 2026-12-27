@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1020" width="1600" height="1020" font-family="Liberation Sans, Arial, sans-serif"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#374151"/></marker><marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c62828"/></marker></defs><rect width="1600" height="1020" fill="#fff"/><text x="800" y="38" font-size="26" font-weight="bold" text-anchor="middle" fill="#1f2937">Serverless order processing: architecture</text>
+<rect x="30" y="120" width="150" height="70" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" />
+<text x="105.0" y="150.1" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">Tester</text>
+<text x="105.0" y="171.1" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">uploads order.json</text>
+<rect x="30" y="270" width="150" height="90" rx="8" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2" />
+<text x="105.0" y="299.6" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">S3</text>
+<text x="105.0" y="320.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">orders bucket</text>
+<text x="105.0" y="341.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">incoming/*.json</text>
+<rect x="260" y="270" width="170" height="90" rx="8" fill="#fce4ec" stroke="#ad1457" stroke-width="2" />
+<text x="345.0" y="299.6" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">EventBridge rule</text>
+<text x="345.0" y="320.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">Object Created</text>
+<text x="345.0" y="341.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">incoming/*.json</text>
+<rect x="260" y="440" width="170" height="80" rx="8" fill="#fce4ec" stroke="#ad1457" stroke-width="2" />
+<text x="345.0" y="464.6" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">SQS queue</text>
+<text x="345.0" y="485.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">events that could</text>
+<text x="345.0" y="506.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">not be delivered</text>
+<polyline points="105,190 105,268" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="180,315 258,315" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="345,360 345,438" fill="none" stroke="#c62828" stroke-width="2.5" marker-end="url(#r)" stroke-dasharray='7 5'/>
+<rect x="500" y="70" width="1070" height="500" rx="12" fill="#fafafa" stroke="#ad1457" stroke-width="2" />
+<text x="520" y="100" font-size="17" font-weight="bold" text-anchor="start" fill="#ad1457">Step Functions: order-processing (Standard). Each step calls its own Lambda (14).</text>
+<polyline points="430,315 465,315 465,175 523,175" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<text x="462" y="335" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">starts</text>
+<rect x="525" y="147" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="600.0" y="180.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">LoadOrder</text>
+<rect x="710" y="147" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="785.0" y="180.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ValidateOrder</text>
+<rect x="895" y="147" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="970.0" y="180.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ClaimOrder</text>
+<rect x="1080" y="115" width="260" height="125" rx="8" fill="#ffffff" stroke="#e65100" stroke-width="2" stroke-dasharray='6 4'/>
+<text x="1210" y="134" font-size="13" font-weight="bold" text-anchor="middle" fill="#1f2937">RunChecks: Parallel</text>
+<rect x="1090" y="143" width="240" height="36" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1210.0" y="165.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">CheckCustomer</text>
+<rect x="1090" y="190" width="240" height="40" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1210.0" y="214.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">Map: CheckProduct per item</text>
+<rect x="1390" y="147" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1465.0" y="180.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">CalculateTotal</text>
+<polyline points="675,175 708,175" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="860,175 893,175" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="1045,175 1078,175" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="1340,175 1388,175" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<rect x="525" y="300" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="600.0" y="333.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ReserveInventory</text>
+<rect x="730" y="300" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="805.0" y="333.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ProcessPayment</text>
+<rect x="935" y="300" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1010.0" y="333.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ConfirmPayment</text>
+<rect x="1140" y="300" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1215.0" y="333.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ConfirmOrder</text>
+<rect x="1390" y="300" width="150" height="56" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="1465.0" y="333.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">SendNotification</text>
+<polyline points="1465,203 1465,265 600,265 600,298" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="675,328 728,328" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="880,328 933,328" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="1085,328 1138,328" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="1290,328 1388,328" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<text x="805" y="374" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">Retry: 3 times when busy</text>
+<rect x="710" y="415" width="600" height="110" rx="8" fill="#fff" stroke="#c62828" stroke-width="2" stroke-dasharray='6 4'/>
+<text x="725" y="436" font-size="14" font-weight="bold" text-anchor="start" fill="#c62828">Undo steps (saga). A failure enters at the step it needs.</text>
+<rect x="730" y="450" width="150" height="56" rx="8" fill="#ffebee" stroke="#c62828" stroke-width="2" />
+<text x="805.0" y="483.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">RefundPayment</text>
+<rect x="935" y="450" width="150" height="56" rx="8" fill="#ffebee" stroke="#c62828" stroke-width="2" />
+<text x="1010.0" y="483.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">ReleaseInventory</text>
+<rect x="1140" y="450" width="150" height="56" rx="8" fill="#ffebee" stroke="#c62828" stroke-width="2" />
+<text x="1215.0" y="483.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">RejectOrder</text>
+<polyline points="880,478 933,478" fill="none" stroke="#c62828" stroke-width="2.5" marker-end="url(#r)" />
+<polyline points="1085,478 1138,478" fill="none" stroke="#c62828" stroke-width="2.5" marker-end="url(#r)" />
+<polyline points="1290,478 1465,478 1465,358" fill="none" stroke="#c62828" stroke-width="2.5" marker-end="url(#r)" />
+<polyline points="1010,356 1010,413" fill="none" stroke="#c62828" stroke-width="2.5" marker-end="url(#r)" stroke-dasharray='7 5'/>
+<text x="1022" y="392" font-size="14" font-weight="bold" text-anchor="start" fill="#c62828">Catch</text>
+<text x="520" y="553" font-size="14" font-weight="normal" text-anchor="start" fill="#1f2937">Ends: OrderConfirmed, DuplicateIgnored, OrderRejected, OrderFailed</text>
+<rect x="710" y="640" width="600" height="120" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2" />
+<text x="1010" y="668" font-size="17" font-weight="bold" text-anchor="middle" fill="#1f2937">DynamoDB (on-demand)</text>
+<rect x="724" y="688" width="108" height="50" rx="8" fill="#fff" stroke="#1565c0" stroke-width="2" />
+<text x="778.0" y="717.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">Customers</text>
+<rect x="840" y="688" width="108" height="50" rx="8" fill="#fff" stroke="#1565c0" stroke-width="2" />
+<text x="894.0" y="717.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">Products</text>
+<rect x="956" y="688" width="108" height="50" rx="8" fill="#fff" stroke="#1565c0" stroke-width="2" />
+<text x="1010.0" y="717.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">Orders</text>
+<rect x="1072" y="688" width="108" height="50" rx="8" fill="#fff" stroke="#1565c0" stroke-width="2" />
+<text x="1126.0" y="717.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">OrderItems</text>
+<rect x="1188" y="688" width="108" height="50" rx="8" fill="#fff" stroke="#1565c0" stroke-width="2" />
+<text x="1242.0" y="717.9" font-size="14" font-weight="bold" text-anchor="middle" fill="#1f2937">Payments</text>
+<polyline points="1010,570 1010,638" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<text x="1022" y="610" font-size="14" font-weight="normal" text-anchor="start" fill="#1f2937">reads, conditional writes, transactions</text>
+<rect x="1370" y="640" width="200" height="120" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" />
+<text x="1470.0" y="674.1" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">Monitoring</text>
+<text x="1470.0" y="695.1" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">CloudWatch logs,</text>
+<text x="1470.0" y="716.1" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">dashboard, 3 alarms</text>
+<text x="1470.0" y="737.1" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">X-Ray traces</text>
+<polyline points="1470,570 1470,638" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<rect x="30" y="870" width="190" height="100" rx="8" fill="#fce4ec" stroke="#ad1457" stroke-width="2" />
+<text x="125.0" y="905.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">EventBridge Scheduler</text>
+<text x="125.0" y="925.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">demo: every 5 min</text>
+<text x="125.0" y="945.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">production: 23:00</text>
+<rect x="290" y="830" width="1020" height="160" rx="12" fill="#fafafa" stroke="#ad1457" stroke-width="2" />
+<text x="310" y="860" font-size="17" font-weight="bold" text-anchor="start" fill="#ad1457">Step Functions: order-report (Standard)</text>
+<rect x="320" y="890" width="170" height="64" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" />
+<text x="405.0" y="917.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">WaitForLateWrites</text>
+<text x="405.0" y="937.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">60 seconds</text>
+<rect x="560" y="890" width="170" height="64" rx="8" fill="#fff3e0" stroke="#e65100" stroke-width="2" />
+<text x="645.0" y="917.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">BuildReport</text>
+<text x="645.0" y="937.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">Lambda</text>
+<rect x="800" y="890" width="170" height="64" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" />
+<text x="885.0" y="917.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">HasOrders</text>
+<text x="885.0" y="937.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">Choice</text>
+<rect x="1040" y="890" width="230" height="64" rx="8" fill="#f3f4f6" stroke="#6b7280" stroke-width="2" />
+<text x="1155.0" y="917.25" font-size="15" font-weight="bold" text-anchor="middle" fill="#1f2937">StoreReport</text>
+<text x="1155.0" y="937.25" font-size="13" font-weight="normal" text-anchor="middle" fill="#1f2937">no Lambda, writes to S3</text>
+<polyline points="220,920 318,920" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="490,922 558,922" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="730,922 798,922" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="970,922 1038,922" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<polyline points="780,760 780,800 645,800 645,888" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" />
+<text x="790" y="790" font-size="14" font-weight="normal" text-anchor="start" fill="#1f2937">orders of the period</text>
+<rect x="1390" y="872" width="180" height="100" rx="8" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2" />
+<text x="1480.0" y="906.6" font-size="16" font-weight="bold" text-anchor="middle" fill="#1f2937">S3</text>
+<text x="1480.0" y="927.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">reports bucket</text>
+<text x="1480.0" y="948.6" font-size="14" font-weight="normal" text-anchor="middle" fill="#1f2937">reports/*.json</text>
+<polyline points="1270,922 1388,922" fill="none" stroke="#374151" stroke-width="2.5" marker-end="url(#a)" /></svg>
