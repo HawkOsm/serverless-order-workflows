@@ -388,14 +388,20 @@ better solution is a small scheduled job that finds old open orders and undoes t
 
 ## 11. Cost analysis
 
-Every service we use is paid per use: when no order arrives and the schedule is off, there is almost
-nothing to pay. The numbers below are estimates, made before deployment.
+**Short answer:** the demo costs a few cents. We sent the same orders through AWS and through a small copy on
+Azure. For this design AWS is cheaper: about $61 against at least $76 for 100,000 orders. Section 11.4 has the
+comparison and the reasons for AWS.
+
+Almost every service we use is paid per use: when no order arrives and the schedule is off, there is almost
+nothing to pay. The numbers below are calculated from list prices, not taken from a bill.
 
 - **Prices:** AWS public price list for eu-north-1 (Stockholm), December 2026, in USD without tax.
 - **Usage:** one confirmed order with two items, counted in a local run of the workflow file.
 - **Assumed:** 0.1 s per Lambda call (256 MB) and 100 KB of logs per order.
-
-TODO after the demo: compare with the real cost in AWS Billing.
+- **Checked on AWS** (27 December 2026): a normal order with two items wrote about 100 KB of logs, and most
+  Lambda calls took 0.04 to 0.09 s. So the assumptions fit.
+- **Not in the table:** X-Ray traces, at most $0.50 per 100,000 orders; and 3 alarms and 12 metrics, together
+  about $4 a month at any number of orders. The free amounts cover most of this for a small shop.
 
 ### 11.1 Cost of orders
 
@@ -423,8 +429,11 @@ TODO after the demo: compare with the real cost in AWS Billing.
 | Reports every 5 minutes for one day (288 × 7) | 2,016 |
 | **Total** | **about 3,100** |
 
-The first 4,000 transitions of a month are free, so the demo should cost **about $0**. Without the
-free tier, these transitions would cost $0.08. The other services add only a few cents.
+These transitions cost **$0.08**, and the other services add only a few cents. The first 4,000 transitions of
+a month are free, and new AWS accounts also have credits, so we expect to pay **nothing**.
+
+**Measured so far:** the complete test run on AWS (19 workflow runs and 8 reports) used about 390
+transitions, 1.6 MB of logs and 241 write units. At list price that is **about 1 cent**.
 
 **The schedule is the part to watch.** It runs even when there are no orders. After two days it has
 used the whole free amount, and a full month costs about $1.40. So it is switched off after the demo
@@ -442,20 +451,66 @@ used the whole free amount, and a full month costs about $1.40. So it is switche
 
 ### 11.4 AWS or Azure
 
-The same system could be built with Azure Logic Apps, Azure Functions and Event Grid.
+The course allows Azure too, so we tested both. We built a small copy of the order workflow on Azure and sent
+the same orders to both clouds on 27 December 2026: 5 valid orders, 5 without enough stock and 5 with a declined
+payment. All 15 orders ended the same way on both. The copy was only a price test: it has no reports, no
+alarms and no duplicate-event queue, and it is not part of this repository.
 
-| | AWS (used here) | Azure (Consumption plan) |
-|---|-----------------|--------------------------|
-| One workflow step | $0.000025 | $0.000025 for a built-in action, $0.000125 for a standard connector |
-| Free steps per month | 4,000 | 4,000 |
-| One million function calls | $0.20 | $0.20 |
+The table shows the measured use of one **valid order** with two items, multiplied by the list price, for
+100,000 orders and without free amounts. It is not taken from a bill.
 
-The steps cost the same, or more where a connector is needed, so Azure would not be cheaper. Its
-advantage is only that student credit can pay the bill. The demo costs almost nothing on AWS, so we
-stayed with AWS, which the assignment describes.
+| Part | AWS (Stockholm) | | Azure (Poland Central) | |
+|------|-----------------|---:|------------------------|---:|
+| Workflow | Step Functions, 21 transitions | $52.50 | Logic Apps, 19 steps | $47.50 |
+| Functions | Lambda, 12 calls | $1.19 | Azure Functions (Flex Consumption), 12 calls | $5.69 |
+| Database | DynamoDB, 21.2 write and 6 read units | $1.50 | Cosmos DB serverless, 106 request units | $3.23 |
+| Logs | CloudWatch Logs, 103 KB | $5.57 | Log Analytics, at least 65 KB | $19.38 |
+| Files | S3 | $0.54 | Blob Storage | $0.58 |
+| Events | EventBridge | $0.10 | Event Grid | $0.06 |
+| **Total** | | **$61.40** | | **at least $76.44** |
+
+The other two order types, calculated in the same way:
+
+| 100,000 orders of one type | AWS | Azure |
+|----------------------------|----:|------:|
+| Valid order | $61 | at least $76 |
+| Not enough stock | $47 | at least $52 |
+| Payment declined, stock given back | $57 | at least $72 |
+
+- **The workflow is a little cheaper on Azure.** One step costs $0.000025 on both. Logic Apps counted only 19,
+  because its choices and endings are built a little differently.
+- **The logs make the difference.** Azure asks $2.99 per GB and AWS $0.54.
+- **Functions cost more on Azure.** Flex Consumption counts at least 1 second for a call, and most of our calls
+  need less than 0.1 s. The older, cheaper plan was refused for Linux in the region we used.
+- **The AWS Lambda price is on the high side.** The valid orders were the first after a break, so many Lambdas
+  had to start first. With warm Lambdas it is about $0.64 (section 11.1).
+
+**What we could not measure:** the Logic Apps workflow logs had not arrived when we calculated this, and
+the saved run history of Logic Apps is not included. Both would make Azure more expensive, so we write "at least".
+The Azure function time is an average over all calls of the test, 16 orders in total. With many orders at the same
+time it can be lower, because calls that run together share the time.
+
+**Azure can be cheaper with another design:** with Durable Functions the workflow is Python code inside Azure
+Functions. We did not test this. Our rough estimate for the workflow part is about $10 instead of $53. AWS has
+a similar cheap option, Express, and we did not choose it for the reasons in section 9.1.
+
+**Why AWS**
+
+1. The assignment describes Step Functions, Lambda and EventBridge and asks for the workflow in Amazon States
+   Language. On Azure the workflow would have to be written again.
+2. Every step of an order is visible and saved. That is what we need when a payment goes wrong.
+3. One DynamoDB transaction changes the stock, the order and the payment together, or nothing. Cosmos DB has no
+   transaction across containers, so our Azure copy had to write one after another and undo by hand.
+4. In our test this design was cheaper on AWS. For the demo the price does not decide: it is a few cents on
+   both. Azure's advantage would be the student credit, and we do not need it for this amount.
+5. For a real shop with 100,000 orders an hour the price would matter. Then we would first move the read-only
+   checks into an Express workflow (section 11.3) and not change the cloud.
 
 Sources: AWS price list (`pricing.us-east-1.amazonaws.com`), pricing pages of
 [Step Functions](https://aws.amazon.com/step-functions/pricing/) and
 [EventBridge](https://aws.amazon.com/eventbridge/pricing/),
-[Azure retail prices](https://prices.azure.com/api/retail/prices) (region Sweden Central), and
-[how Logic Apps counts steps](https://learn.microsoft.com/en-us/azure/logic-apps/logic-apps-pricing).
+[Azure retail prices](https://prices.azure.com/api/retail/prices) (region Poland Central),
+[how Logic Apps counts steps](https://learn.microsoft.com/en-us/azure/logic-apps/logic-apps-pricing),
+[how Flex Consumption is billed](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan), and
+[how Durable Functions is billed](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-billing).
+All prices were checked on 27 December 2026.
