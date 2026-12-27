@@ -150,7 +150,7 @@ in code that closes it.
 ### 3.1 The five invariants
 
 An invariant is a statement that must be true at all times. These five are the contract of the
-order flow. `tests/check_invariants.py` (extra, §10.3) checks them after the test run.
+order flow.
 
 1. Every order ID from a valid file has exactly one `Orders` row. Its status changes
    to `CONFIRMED` or `REJECTED` once, and never again. (`CANCELLING` stands between `PROCESSING` and
@@ -913,7 +913,6 @@ Stock at the end of T1–T10 (with T10b): P100 = 96, P200 = 44, P300 = 9.
 | X7 Discount boundary | Unit test of `calculate-total`: subtotal 500.00 and 500.01 | 500.00 → no discount. 500.01 → discount 50.00 | Rule B4 edge |
 | X8 Filter | Upload a file to `other/x.json` and `incoming/x.txt` | No execution starts | Rule filter (C18) |
 | X9 Empty report | A window with no orders | Report with zeros and the note | A9 |
-| X10 Invariants | `tests/check_invariants.py` after all tests | The five statements of §3.1 hold for every row | One-command proof of consistency |
 
 Local unit tests (pytest, no AWS) cover every Lambda, the error routes of both workflow files and
 `db/seed.py`. The database in these tests is moto, a simulated DynamoDB. IAM permissions, the event

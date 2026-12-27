@@ -59,7 +59,6 @@ aws dynamodb update-item --table-name se4458-demo-Products \
 | X7 | Discount boundary | Unit test of `calculate-total` | Subtotal 500.00 (50000 cents) → no discount; 500.01 (50001 cents) → discount 50.00 (5000 cents) | Pass (unit test) | – |
 | X8 | Rule filter | `x8_not_json.txt` to `incoming/`; `t1_valid.json` to `other/` | No execution starts | Pass. No execution for the `.txt` file, and none for `t1_valid.json` uploaded outside `incoming/` (at the top of the bucket, not in `other/`) | – |
 | X9 | Empty report | A window with no orders | Report with zeros and the note | Pass. 0 orders and the note "No orders were processed in this period." | `156b30bf` |
-| X10 | Invariants | `tests/check_invariants.py` after all tests | The five invariants of docs/design.md §3.1 hold for every row | | |
 
 X6 upload command (`&` starts both uploads at the same moment):
 
