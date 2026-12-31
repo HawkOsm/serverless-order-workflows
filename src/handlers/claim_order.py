@@ -47,6 +47,7 @@ def save_new_order(event: dict[str, Any]) -> bool:
             Item={"orderId": event["orderId"], "customerId": event["customerId"],
                   "contentHash": event["contentHash"], "status": "PROCESSING",
                   "stockReserved": False, "executionId": event["executionId"],
+                  "openState": "OPEN",  # in the index byOpenState until the order is finished
                   "sourceKey": event["source"]["key"], "createdAt": now_iso()},
             ConditionExpression="attribute_not_exists(orderId)")
         return True

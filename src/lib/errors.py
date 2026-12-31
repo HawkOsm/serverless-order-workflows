@@ -55,3 +55,7 @@ class ConfirmSimulatedError(Exception):
 
 class NotificationError(Exception):
     """send-notification: the notification could not be sent."""
+
+
+class RecoveryError(Exception):
+    """Some unfinished orders could not be undone."""

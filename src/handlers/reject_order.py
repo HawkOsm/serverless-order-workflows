@@ -56,7 +56,8 @@ def close_order(order_id: str, state: dict[str, Any], me: str) -> Outcome:
                 Key={"orderId": order_id},
                 UpdateExpression="SET #status = :rejected, rejectionReason = :reason, "
                                  "rejectionDetail = :detail, totalAmount = :zero, "
-                                 "processedAt = :now, processedDate = :day",
+                                 "processedAt = :now, processedDate = :day "
+                                 "REMOVE openState",
                 ConditionExpression="#status = :seen AND executionId = :me AND stockReserved = :no",
                 ExpressionAttributeNames={"#status": "status"},
                 ExpressionAttributeValues={

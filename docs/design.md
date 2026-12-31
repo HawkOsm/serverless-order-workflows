@@ -37,7 +37,7 @@ that proves it. Tick the last column while building.
 
 | # | Requirement | Where | Shown by | Done |
 |---|-------------|-------|----------|------|
-| C1 | At least 5 independent Lambdas, one responsibility each | `src/` (15 functions, table in §4.2) | Lambda console in video | ☐ |
+| C1 | At least 5 independent Lambdas, one responsibility each | `src/` (16 functions, table in §4.2) | Lambda console in video | ☐ |
 | C2 | Not one big Lambda | Orchestration is only in `statemachines/order.asl.json` | Graph view | ☐ |
 | C3 | Two Step Functions workflows | `statemachines/order.asl.json`, `statemachines/report.asl.json` | Video | ☐ |
 | C4 | Task states call Lambdas | 15 Lambda Task states in the order workflow (14 functions; `reject-order` is used by two states) | Graph view | ☐ |
@@ -213,7 +213,7 @@ fails its condition and changes nothing.
 | S3 reports bucket | Stores report files. Sends no events. | `template.yaml` `ReportsBucket` |
 | CloudWatch Logs, X-Ray | Monitoring | `template.yaml` |
 
-### 4.2 Lambda functions (15)
+### 4.2 Lambda functions (16)
 
 | Function | Single responsibility | Database access |
 |----------|-----------------------|-----------------|
@@ -485,6 +485,10 @@ DynamoDB's `BETWEEN` includes both ends, so the query ends 1 ms before the windo
 an order that finished 50 ms before the window end could be missing from this report, and it
 would not be in the next one either.
 
+**Late index writes.** The index is updated after the table, so 60 seconds of waiting can be too short.
+A scheduled run therefore builds the period before once more and replaces its file. A delay longer than
+a whole period is still missed.
+
 **What is counted.** Orders whose `processedAt` is inside the window.
 `totalOrders = successfulOrders + rejectedOrders`. Orders still `PROCESSING` are not counted;
 they appear in the window in which they finish. Duplicate uploads are not orders and are not
@@ -550,7 +554,7 @@ because of our system (`PROCESSING_ERROR`, `PAYMENT_NOT_FOUND`), the same orders
   `OrdersRejected` with and without a `Reason` dimension (`reject-order`), `DuplicateOrders`
   (`claim-order`). No extra IAM permission is needed: the metrics come from the log lines.
 - **Dashboard** `se4458-<stage>-orders` (`template.yaml`): executions, p50/p95 duration,
-  confirmed vs rejected, revenue, errors of all 15 Lambdas, report runs. With the logs and the X-Ray
+  confirmed vs rejected, revenue, errors of all 16 Lambdas, report runs. With the logs and the X-Ray
   traces, all three pillars of observability are covered: metrics, logs and traces.
 - **Alarms.** `rejection-spike`: more than 20 rejections in 5 minutes. A broken upstream system that
   sends bad files usually shows up this way.
@@ -762,7 +766,7 @@ together.
 
 | # | Scenario / ambiguity | Decision | Reason | In the implementation | Limitation |
 |---|----------------------|----------|--------|-----------------------|------------|
-| A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` string, `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
+| A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` non-empty string (max 64 chars), `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
 | A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `release-inventory` | A crashed execution can leave stock held (L3) |
 | A3 | Temporary vs permanent payment failure | Temporary = timeout or throttling → retry 3× with backoff. Permanent = declined → no retry. Retries used up → rejected | Retrying a declined card cannot succeed; retrying a timeout often does | `process-payment`, Retry and Catch on `ProcessPayment` | Simulated through the `simulate` field |
 | A4 | Payment succeeds, later step fails | Refund, then give the stock back, then reject: three steps, each one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order, and each undo step is visible in the graph | `refund-payment`, `release-inventory`, `reject-order` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
@@ -850,9 +854,8 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
   `release-inventory` → `reject-order` (§7.4). If the failure was only a lost answer and
   the order is in fact `CONFIRMED`, it is kept. Notification failure after confirmation does
   not undo anything. Test X3 and X1.
-- Honest limit: if the execution itself dies (L3), a captured payment could stay with an order
-  in `PROCESSING` until somebody continues the execution by hand (Redrive). Better: a small scheduled
-  job that finds old `PROCESSING` orders and runs the undo steps.
+- If the execution itself dies, `recover-orders` (scheduled, every 15 minutes) finds the unfinished order
+  and runs the same undo steps (L3).
 
 ### 9.1 Known limitations (README §10)
 
@@ -860,7 +863,7 @@ How SQS would help (not implemented, except the dead-letter queue on the rule):
 |---|------------|
 | L1 | Payment, refund and notification are simulated |
 | L2 | An order ID cannot be reused after a rejection, except when the file was invalid (A18) |
-| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING`, possibly with stock held or a payment. There is no clean-up job; somebody must continue the workflow with Redrive (possible for 14 days) |
+| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING` until `recover-orders` finishes the undo (every 15 minutes, only for runs that are no longer running). The customer is not notified then. An order it cannot undo raises the alarm `order-recovery-failed` and needs a person |
 | L4 | Many orders for one product at the same moment cause transaction conflicts; after the retries an order can be rejected with `PROCESSING_ERROR` |
 | L5 | Failed notifications are recorded, not re-sent |
 | L6 | The report index has one partition per day; very high load would need several partitions per day |

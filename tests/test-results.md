@@ -1,5 +1,8 @@
 # Test scenarios and results
 
+> The AWS results below are from the version before `recover-orders`, the report re-check and the product ID
+> length limit. Those three changes are covered by local tests only and have not been deployed.
+
 ## Setup
 
 1. Deploy, wait 15 minutes (docs/aws-guide.md), then `python db/seed.py --stage demo --reset`.

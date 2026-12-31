@@ -94,3 +94,11 @@ def test_a_period_given_by_hand(database):
 
 def test_without_input_it_reports_up_to_the_last_full_minute(database):
     assert report()["periodEnd"].endswith(":00.000Z")
+
+
+def test_a_scheduled_report_asks_for_the_period_before_again(database):
+    result = report(scheduledTime="2026-12-24T20:00:00Z")
+    assert result["recheck"] == {"periodStart": "2026-12-24T19:50:00.000Z", "periodEnd": "2026-12-24T19:55:00.000Z"}
+    again = report(**result["recheck"])
+    assert "recheck" not in again  # one step back, never a chain
+    assert again["s3Key"] == report(scheduledTime="2026-12-24T19:55:00Z")["s3Key"]  # replaces that file

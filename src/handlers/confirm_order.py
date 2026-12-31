@@ -49,7 +49,8 @@ def set_confirmed(order_id: str, pricing: dict[str, Any], payment: dict[str, Any
         "TableName": require_env("ORDERS_TABLE"), "Key": {"orderId": order_id},
         "UpdateExpression": "SET #status = :confirmed, subtotal = :subtotal, discount = :discount, "
                             "deliveryCharge = :delivery, totalAmount = :total, paymentId = :payment, "
-                            "processedAt = :now, processedDate = :day, notificationStatus = :pending",
+                            "processedAt = :now, processedDate = :day, notificationStatus = :pending "
+                            "REMOVE openState",
         "ConditionExpression": "#status = :processing AND executionId = :me AND stockReserved = :yes",
         "ExpressionAttributeNames": {"#status": "status"},
         "ExpressionAttributeValues": {

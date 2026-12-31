@@ -12,7 +12,7 @@ right after reading.) Amounts become `"185.00"` text only for people (the report
 |-------|-----|------------|
 | **Customers** | `customerId` | `name`, `eligibilityStatus` (`ACTIVE` / `BLOCKED`) |
 | **Products** | `productId` | `name`, `unitPrice`, `availableQuantity` |
-| **Orders** | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `CANCELLING` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate` |
+| **Orders** | `orderId` | `customerId`, `contentHash`, `status` (`PROCESSING` / `CONFIRMED` / `CANCELLING` / `REJECTED`), `executionId`, `sourceKey`, `orderIdInFile`, `createdAt`, `stockReserved` (bool), `reservedItems` (list of `{productId, quantity}`), `subtotal`, `discount`, `deliveryCharge`, `totalAmount`, `paymentId`, `rejectionReason`, `rejectionDetail`, `notificationStatus` (`PENDING` / `SENT` / `FAILED`), `notifiedAt`, `notificationError`, `duplicateAttempts`, `processedAt`, `processedDate`, `openState` (`OPEN`, only while unfinished) |
 | **OrderItems** | `orderId` + `productId` | `name`, `quantity`, `unitPrice` (price at purchase), `lineTotal` |
 | **Payments** | `orderId` | `paymentId`, `amount`, `method`, `status` (`CAPTURED` / `REFUNDED`), `executionId`, `createdAt`, `refundedAt` |
 
@@ -69,7 +69,8 @@ hour a sharded key (`processedDate#0..9`) would spread the writes.
 | `reject-order`, order not claimed by this execution | `PutItem Orders` (`status=REJECTED`), under the order ID or a `FILE#…` key | `attribute_not_exists(orderId)` |
 | `send-notification` | `GetItem Orders`; `UpdateItem Orders` (`notificationStatus=SENT`) | `executionId=:me` |
 | `RecordNotificationFailure` (Step Functions, no Lambda) | `UpdateItem Orders` (`notificationStatus=FAILED`) | `executionId=:me`, and `notificationStatus` is not `SENT` |
-| `build-report` | `Query byProcessedDate`, following `LastEvaluatedKey` | – |
+| `build-report` | `Query byProcessedDate`, following `LastEvaluatedKey`; twice in a scheduled run | – |
+| `recover-orders` | `Query byOpenState`, then the three undo steps below | run not `RUNNING`; the undo steps' own conditions |
 
 All reads of `Orders` and `Payments` in the order flow are strongly consistent too: they decide
 whether something is undone.

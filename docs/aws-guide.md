@@ -93,7 +93,7 @@ To run everything again, first empty the tables with the command from step 2.5. 
 
 [docs/video-script.md](video-script.md) lists what to show. Good places:
 
-- **Lambda → Functions**: filter by `se4458`, 15 functions.
+- **Lambda → Functions**: filter by `se4458`, 16 functions.
 - **EventBridge → Rules**: `se4458-demo-order-uploaded`. **EventBridge → Schedules**: `se4458-demo-order-report`.
 - **CloudWatch → Dashboards**: `se4458-demo-orders`.
 

@@ -3,7 +3,9 @@
 Input:  {input: {scheduledTime}, executionId}            from EventBridge Scheduler, or
         {input: {periodStart, periodEnd}, executionId}   for a manual run
         (neither: the period ends at the last full minute)
-Output: the report (see models.py) and s3Key, where the workflow stores it
+Output: the report (see models.py) and s3Key, where the workflow stores it. A run that was not
+        given both ends also returns `recheck`, the period before: the workflow builds that one
+        again, so an order that reached the index too late is still counted.
 
 The period is [start, end): an order exactly on the edge is in one report, never in two.
 """
@@ -27,8 +29,11 @@ TECHNICAL_REASONS = ("PROCESSING_ERROR", "PAYMENT_NOT_FOUND")
 def handler(event: dict[str, Any], context: Any) -> Report:
     logger.info("build-report", extra={"event": event})
     start, end = reporting_period(event["input"])
-    return {"periodStart": to_iso(start), "periodEnd": to_iso(end), "generatedAt": now_iso(),
-            **count_orders(finished_orders(start, end)), "s3Key": file_name(start, end)}
+    report = {"periodStart": to_iso(start), "periodEnd": to_iso(end), "generatedAt": now_iso(),
+              **count_orders(finished_orders(start, end)), "s3Key": file_name(start, end)}
+    if "periodStart" not in event["input"]:
+        report["recheck"] = {"periodStart": to_iso(start - (end - start)), "periodEnd": to_iso(start)}
+    return report
 
 
 def reporting_period(given: dict[str, str]) -> tuple[datetime, datetime]:

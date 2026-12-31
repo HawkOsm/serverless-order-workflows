@@ -11,7 +11,7 @@ SE 4458 Software Architecture & Design of Modern Large Scale Systems, Assignment
 
 | Required (spec §9.1) | Location |
 |----------------------|----------|
-| Lambda source code | `src/handlers/<function>.py` (15 functions, Python), shared code in `src/lib/` |
+| Lambda source code | `src/handlers/<function>.py` (16 functions, Python), shared code in `src/lib/` |
 | Step Functions definitions (ASL JSON) | `statemachines/order.asl.json`, `statemachines/report.asl.json` |
 | EventBridge event rule | `template.yaml` → `OrderProcessingStateMachine` → `Events.OrderUploaded` |
 | EventBridge Scheduler configuration | `template.yaml` → `ReportStateMachine` → `Events.ReportSchedule` |
@@ -123,9 +123,17 @@ charged. [docs/step_pipeline.md](docs/step_pipeline.md) has the full drawing and
 | `BuildReport` | Task | Counts the orders of the period and adds up the revenue |
 | `HasOrders` | Choice | If there were no orders, `NoOrdersInPeriod` adds a note |
 | `StoreReport` | Task | Saves the report in S3, directly from Step Functions, without a Lambda |
+| `HasEarlierPeriod`, `BuildEarlierReport`, `StoreEarlierReport` | **Choice**, Task | A scheduled run builds the period before once more and replaces its file, so an order that reached the index late is still counted |
 
 The period ends at the **planned** start time of the schedule, not at "now". So a late start does not
-move the period, and every order is in exactly one report.
+move the period, and every order belongs to exactly one period. A write that reaches the index more than
+one whole period late is still missed.
+
+### 3.3 Recovery of unfinished orders
+
+Every 15 minutes `recover-orders` reads the index `byOpenState`, which holds only unfinished orders. For
+each one older than 5 minutes whose run is no longer `RUNNING`, it runs the same three undo steps as the
+workflow. Their conditions stay in force, so money and stock are never returned twice.
 
 A report contains `totalOrders`, `successfulOrders`, `rejectedOrders`, `totalRevenue` (in cents) and
 `generatedAt`. It also lists the rejected orders by reason and counts the technical failures.
@@ -160,7 +168,7 @@ Each row: scenario or ambiguity → decision → reason → where in the code �
 
 | # | Scenario / ambiguity | Decision | Reason | In the implementation | Limitation |
 |---|----------------------|----------|--------|-----------------------|------------|
-| A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` string, `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
+| A1 | What is a valid order? | `orderId`: only capital letters, digits and `-` (max 64 chars, no `-` first). `customerId`: non-empty string (max 64 chars). 1–20 items. Each item: `productId` non-empty string (max 64 chars), `quantity` integer 1–100. No repeated `productId`. `paymentMethod` in `CREDIT_CARD`, `DEBIT_CARD`, `PAYPAL`. `deliveryType` in `STANDARD`, `EXPRESS`. File is a JSON object without repeated field names, at most 100 KB (also after parsing: `1e15` becomes `1000000000000000.0`) | Reject bad data before any database work. One way to write an ID: with `ord-1` or an extra space, the same order would look new and be charged again. No repeated product: a transaction cannot update one item twice | `validate-order`, `load-order` | Lists and limits are fixed in code |
 | A2 | When is inventory updated? | Stock is taken before payment and given back if the order is not confirmed. Only confirmed orders change stock permanently | A customer is never charged for a unit that is gone | `reserve-inventory`, `release-inventory` | A crashed execution can leave stock held (L3) |
 | A3 | Temporary vs permanent payment failure | Temporary = timeout or throttling → retry 3× with backoff. Permanent = declined → no retry. Retries used up → rejected | Retrying a declined card cannot succeed; retrying a timeout often does | `process-payment`, Retry and Catch on `ProcessPayment` | Simulated through the `simulate` field |
 | A4 | Payment succeeds, later step fails | Refund, then give the stock back, then reject: three steps, each one transaction. If the order was in fact confirmed, keep it | Saga compensation. The customer never pays for an unconfirmed order, and each undo step is visible in the graph | `refund-payment`, `release-inventory`, `reject-order` | Refund is simulated; a real one is an external call (docs/design.md §7.4) |
@@ -233,7 +241,7 @@ access only to the tables and buckets it needs.
   rejections do not count); any event in the dead-letter queue.
 - X-Ray traces for both workflows and all Lambdas.
 - Everything about one order: in CloudWatch Logs Insights, select the log groups
-  `/se4458/demo/lambdas` (all 15 Lambdas) and `/aws/vendedlogs/states/se4458-demo-order-processing`
+  `/se4458/demo/lambdas` (all 16 Lambdas) and `/aws/vendedlogs/states/se4458-demo-order-processing`
   (the workflow), then run:
 
   ```
@@ -365,9 +373,9 @@ is available again, and the order is stored as rejected (test X3). Two special c
 **No double payment.** `Payments` has one row per order ID. If `ProcessPayment` runs again, it finds the
 payment that is already there and returns it.
 
-**What is not solved:** if the workflow itself is stopped, for example by hand, nobody runs the undo
-steps. The order stays `PROCESSING` or `CANCELLING` until a person continues the workflow (Redrive). A
-better solution is a small scheduled job that finds old open orders and undoes them.
+**Stopped runs.** If a workflow stops inside the undo, or is stopped by hand, `recover-orders` finds the order
+in the sparse index `byOpenState` (partition `openState`, sort `createdAt`) and finishes the undo. Orders
+written before this index existed have no `openState` and are not found.
 
 ## 10. Known limitations
 
@@ -375,7 +383,7 @@ better solution is a small scheduled job that finds old open orders and undoes t
 |---|------------|
 | L1 | Payment, refund and customer message are simulated |
 | L2 | An order ID cannot be used again after a rejection, except when the file was invalid (A18) |
-| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING`. It may still hold stock or a payment. There is no clean-up job; a person must continue the workflow with Redrive (possible for 14 days) |
+| L3 | If a workflow is stopped by hand, or an undo step fails 9 times, the order stays `PROCESSING` or `CANCELLING` until `recover-orders` finishes the undo (every 15 minutes, only for runs that are no longer running). The customer is not notified then. An order it cannot undo raises the alarm `order-recovery-failed` and needs a person |
 | L4 | Many orders for one product at the same moment can conflict. After the retries, an order can be rejected with `PROCESSING_ERROR` |
 | L5 | A failed notification is recorded but not sent again |
 | L6 | The report index has one partition per day. A very high load would need several |

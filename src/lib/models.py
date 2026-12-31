@@ -123,3 +123,4 @@ class Report(TypedDict):
     currency: Literal["USD"]
     rejectedByReason: dict[str, int]
     s3Key: str
+    recheck: NotRequired[dict[str, str]]  # the earlier period to build again

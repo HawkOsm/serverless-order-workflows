@@ -193,7 +193,7 @@ The example is the usual "transaction rollback" picture for Step Functions. Ours
 
 | Requirement | Where |
 |---|---|
-| At least 5 Lambdas, one job each | 15 functions |
+| At least 5 Lambdas, one job each | 16 functions |
 | Two workflows | order and report. The undo workflow from section 5 is an extra and not built |
 | Choice, Parallel, Map | order valid? duplicate? checks passed? / `RunChecks` / `CheckProduct` |
 | Retry and Catch | payment retries / the arrows into the staircase |

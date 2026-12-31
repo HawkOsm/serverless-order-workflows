@@ -24,6 +24,14 @@ REPORT_INDEX = {
 }
 
 
+OPEN_INDEX = {
+    "IndexName": "byOpenState",
+    "KeySchema": [{"AttributeName": "openState", "KeyType": "HASH"},
+                  {"AttributeName": "createdAt", "KeyType": "RANGE"}],
+    "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["executionId"]},
+}
+
+
 class Database:
     """The five tables in moto, a simulated DynamoDB. It checks conditions and transactions."""
 
@@ -63,8 +71,8 @@ def database(monkeypatch):
             monkeypatch.setenv(variable, variable.lower())
             fields, index = list(keys), {}
             if variable == "ORDERS_TABLE":
-                fields += ["processedDate", "processedAt"]
-                index = {"GlobalSecondaryIndexes": [REPORT_INDEX]}
+                fields += ["processedDate", "processedAt", "openState", "createdAt"]
+                index = {"GlobalSecondaryIndexes": [REPORT_INDEX, OPEN_INDEX]}
             db.client.create_table(
                 TableName=variable.lower(), BillingMode="PAY_PER_REQUEST",
                 AttributeDefinitions=[{"AttributeName": f, "AttributeType": "S"} for f in fields],

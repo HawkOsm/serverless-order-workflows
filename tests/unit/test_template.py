@@ -11,7 +11,7 @@ FUNCTIONS = dict(re.findall(r"^  (\w+)Function:\n    Type: AWS::Serverless::Func
 
 
 def test_all_functions_are_found():
-    assert len(FUNCTIONS) == 15
+    assert len(FUNCTIONS) == 16
 
 
 @pytest.mark.parametrize("name", FUNCTIONS)
@@ -26,7 +26,7 @@ def test_every_handler_exists(name):
     assert callable(getattr(importlib.import_module(module), function))
 
 
-@pytest.mark.parametrize("name", [name for name in FUNCTIONS if name != "BuildReport"])
+@pytest.mark.parametrize("name", [name for name in FUNCTIONS if name not in ("BuildReport", "RecoverOrders")])
 def test_the_order_workflow_may_call_every_order_function(name):
     assert f"{name}Arn: !GetAtt {name}Function.Arn" in TEXT
     assert f"LambdaInvokePolicy: {{ FunctionName: !Ref {name}Function }}" in TEXT

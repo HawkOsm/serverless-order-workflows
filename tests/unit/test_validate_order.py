@@ -4,6 +4,7 @@ import copy
 import pytest
 
 from handlers import validate_order
+from handlers.validate_order import find_item_problems
 
 ORDER = {
     "orderId": "ORD-1", "customerId": "C-1",
@@ -82,3 +83,9 @@ def test_the_same_order_written_differently_has_the_same_hash():
     {"paymentMethod": "PAYPAL"}, {"deliveryType": "STANDARD"}])
 def test_another_order_has_another_hash(changes):
     assert check()["contentHash"] != check(**changes)["contentHash"]
+
+
+@pytest.mark.parametrize("length, allowed", [(64, True), (65, False), (3000, False)])
+def test_a_product_id_has_a_maximum_length(length, allowed):
+    items = [{"productId": "P" * length, "quantity": 1}]
+    assert (find_item_problems(items) == []) is allowed

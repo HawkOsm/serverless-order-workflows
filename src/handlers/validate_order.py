@@ -21,6 +21,7 @@ ORDER_ID = re.compile(r"[A-Z0-9][A-Z0-9-]{0,63}")
 PAYMENT_METHODS = ("CREDIT_CARD", "DEBIT_CARD", "PAYPAL")
 DELIVERY_TYPES = ("STANDARD", "EXPRESS")
 MAX_ITEMS = 20
+MAX_ID_LENGTH = 64  # customerId and productId; far below the 2,048 bytes of a DynamoDB key
 MAX_QUANTITY = 100
 
 
@@ -37,7 +38,7 @@ def find_problems(order: dict[str, Any]) -> list[str]:
     order_id, customer_id = order.get("orderId"), order.get("customerId")
     if not isinstance(order_id, str) or not ORDER_ID.fullmatch(order_id):
         reasons.append("orderId must be 1 to 64 capital letters, digits and hyphens")
-    if not isinstance(customer_id, str) or not 1 <= len(customer_id) <= 64:
+    if not isinstance(customer_id, str) or not 1 <= len(customer_id) <= MAX_ID_LENGTH:
         reasons.append("customerId must be a text of 1 to 64 characters")
     reasons += find_item_problems(order.get("items"))
     if order.get("paymentMethod") not in PAYMENT_METHODS:
@@ -59,8 +60,8 @@ def find_item_problems(items: Any) -> list[str]:
             reasons.append(f"items[{i}] must be an object")
             continue
         product_id, quantity = item.get("productId"), item.get("quantity")
-        if not isinstance(product_id, str) or not product_id:
-            reasons.append(f"items[{i}].productId must be a text")
+        if not isinstance(product_id, str) or not 1 <= len(product_id) <= MAX_ID_LENGTH:
+            reasons.append(f"items[{i}].productId must be a text of 1 to {MAX_ID_LENGTH} characters")
         elif product_id in seen:  # a DynamoDB transaction cannot change one product twice
             reasons.append(f"items[{i}].productId is repeated")
         else:
