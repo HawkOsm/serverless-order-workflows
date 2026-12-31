@@ -1,36 +1,28 @@
 """Read the uploaded order file from S3 and parse it.
 
 Input:  {source: {bucket, key, size, versionId, sequencer}, executionId}
-Output: the parsed order object (stored at $.order). Not checked yet: validate-order does that.
-Rules:  BEFORE get_object, refuse (raise OrderLocationError) when
-          - bucket != ORDERS_BUCKET, or
-          - key does not start with ORDERS_PREFIX or does not end with ".json".
-        This stops a manually started execution from reading another location ("gateway bypass").
-        Read exactly the version that was uploaded: get_object(..., VersionId=versionId). The bucket
-        keeps every version. Without the version ID, two files with the same name could both
-        read the second file, and the first order would be lost without a trace.
-        AFTER get_object and before reading Body, refuse a file whose ContentLength is above
-        MAX_ORDER_BYTES (100 KB). source.size is only information: a manual start can write any
-        number there.
-        Use the key exactly as it arrives. EventBridge delivers it plain (only direct S3
-        notifications are URL-encoded); decoding would break file names with + or %.
-Errors: OrderLocationError, OrderParseError (not valid JSON, not a JSON object, or a field name
-        twice in one object).
-        All are caught by the workflow and stored as UNREADABLE_FILE.
-        json.loads keeps only the last value when a name comes twice: a second "items" list would
-        silently replace the first one. So give it an object_pairs_hook that raises
-        OrderParseError when a name is repeated.
-        json.loads is more tolerant than JSON: it accepts NaN, 1e400 and broken characters (half
-        of a surrogate pair), and Step Functions cannot carry those. So after parsing, try
-            text = json.dumps(order, allow_nan=False, ensure_ascii=False).encode()
-        and turn every ValueError of the two calls into OrderParseError.
-        Then refuse the order (OrderLocationError, too big) if len(text) > MAX_ORDER_BYTES. Python
-        writes 1e15 back as 1000000000000000.0, so a small file can grow. Above 256 KB Step
-        Functions stops with States.DataLimitExceeded, which no Catch can handle: a paid order
-        would stay half done.
-Log:    one more line after parsing, with orderId and executionId, so that the log search
-        (README section 7) finds this step too.
-Read only: this function has no write permission anywhere.
+Output: the parsed order object (stored at $.order). validate-order checks its contents next.
+Errors: OrderLocationError (wrong place or too big), OrderParseError (not usable JSON).
+        The workflow catches both and stores the order as UNREADABLE_FILE.
+
+Why it works this way:
+- Only .json files under ORDERS_PREFIX in our own bucket are read, so an execution started by
+  hand can't read another location.
+- It reads exactly the version that was uploaded. Otherwise two files with the same name could
+  both read the second file, and the first order would be lost without a trace.
+- The size limit uses S3's ContentLength, because source.size can be any number in an execution
+  started by hand.
+- The key is used as it arrives: EventBridge doesn't URL-encode it, so decoding would break names
+  with + or %.
+- A repeated field name is refused: json.loads would keep only the last value, so a second
+  "items" list would silently replace the first.
+- The order is written back to JSON once, because Python accepts values that Step Functions can't
+  carry (NaN, 1e400, half of a surrogate pair).
+- The size is checked again after that, since numbers can grow (1e15 becomes 1000000000000000.0).
+  Above 256 KB, Step Functions stops with an error no Catch can handle, leaving a paid order
+  half done.
+
+This function has no write permission anywhere.
 """
 import json
 from typing import Any
